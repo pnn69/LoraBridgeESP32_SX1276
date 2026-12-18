@@ -1,0 +1,711 @@
+PROJECT: LoRaBridge
+HARDWARE: ESP8266 + RFM95 / SX1276
+FRAMEWORK: Arduino
+BUILD SYSTEM: PlatformIO
+
+Create a complete Arduino firmware project for
+an ESP8266-based LoRa-to-MQTT bridge.
+
+The firmware must reproduce the existing working
+LoRaBridge implementation described below.
+
+Generate:
+
+1. platformio.ini
+2. src/main.cpp
+
+Use these libraries:
+
+- RadioLib 8.0.0
+- ArduinoJson 7.4.3
+- ESP8266WiFi
+- WiFiManager
+- ArduinoOTA
+- PubSubClient
+
+The serial interface is used for debugging only.
+
+==================================================
+1. HARDWARE
+==================================================
+
+Microcontroller:
+
+ESP8266
+
+LoRa module:
+
+RFM95 / SX1276
+
+RadioLib initialization:
+
+SX1276 radio = new Module(
+    15,
+    5,
+    4,
+    RADIOLIB_NC
+);
+
+Pin configuration:
+
+CS:    GPIO15
+DIO0:  GPIO5
+RESET: GPIO4
+DIO1:  Not connected
+
+Do not change this wiring.
+
+==================================================
+2. LORA CONFIGURATION
+==================================================
+
+Frequency:        868.400 MHz
+Bandwidth:        125 kHz
+Spreading factor: 7
+Coding rate:      5
+Sync word:        0x12
+TX power:         14 dBm
+Preamble length:  8
+
+Use RadioLib ConfigLoRa_t.
+
+Maximum LoRa packet:
+
+240 bytes.
+
+Receive timeout:
+
+1000 milliseconds.
+
+Use:
+
+radio.receive(
+    packet,
+    0,
+    LORA_RX_TIMEOUT_MS
+);
+
+The current implementation uses bounded blocking
+reception, not asynchronous interrupts.
+
+Preserve this behavior.
+
+==================================================
+3. WIFI
+==================================================
+
+Use ESP8266WiFi and WiFiManager.
+
+WiFiManager access point:
+
+LoRaBridge-Setup
+
+Use:
+
+WiFi.mode(WIFI_STA);
+WiFi.hostname(OTAhost);
+WiFi.setAutoReconnect(true);
+
+Connect using:
+
+wifiManager.autoConnect(WIFI_AP_NAME);
+
+Restart the ESP8266 if initial connection fails.
+
+Automatically reconnect WiFi when disconnected.
+
+WiFi retry interval:
+
+10000 milliseconds.
+
+Do not hardcode WiFi credentials.
+
+==================================================
+4. OTA
+==================================================
+
+Use ArduinoOTA.
+
+OTA hostname:
+
+LoraMqttBridgeA
+
+When OTA starts:
+
+1. Set otaInProgress = true.
+2. Disconnect MQTT.
+3. Put the LoRa radio into sleep mode.
+4. Stop normal application processing.
+
+Print OTA progress and errors.
+
+Restart the ESP8266 on OTA error.
+
+Service ArduinoOTA regularly from loop().
+
+==================================================
+5. MQTT CONFIGURATION
+==================================================
+
+MQTT broker:
+
+192.168.1.11
+
+Port:
+
+1883
+
+MQTT client ID:
+
+LoRaBridgeA
+
+Use configurable MQTT username and password.
+
+Do not hardcode or reproduce real credentials.
+Use placeholders for the user to fill in locally.
+
+MQTT keepalive:
+
+30 seconds.
+
+PubSubClient buffer:
+
+512 bytes.
+
+MQTT reconnect interval:
+
+5000 milliseconds.
+
+Publish bridge status as retained MQTT messages.
+
+==================================================
+6. MQTT TOPICS
+==================================================
+
+MQTT -> LoRa commands:
+
+lorabridge/tx
+
+LoRa telemetry -> MQTT:
+
+lorabridge/rx/<node>
+
+LoRa ACK -> MQTT:
+
+lorabridge/ack/<node>
+
+Bridge status:
+
+lorabridge/status
+
+When connected:
+
+Publish:
+
+lorabridge/status = online
+
+Retained = true.
+
+Configure the MQTT Last Will:
+
+lorabridge/status = offline
+
+Retained = true.
+
+Subscribe to:
+
+lorabridge/tx
+
+==================================================
+7. MQTT COMMAND RECEPTION
+==================================================
+
+Use a PubSubClient callback.
+
+When a message arrives on:
+
+lorabridge/tx
+
+Parse the JSON.
+
+Example:
+
+{
+  "to": "floor5",
+  "id": 123,
+  "cmd": "pulse",
+  "relay": 1,
+  "duration": 0.25
+}
+
+Validate:
+
+- JSON
+- Destination node name
+- Command ID
+- Packet length
+
+Node names may contain:
+
+A-Z
+a-z
+0-9
+_
+-
+
+Maximum node name length:
+
+32 characters.
+
+Only one command may be outstanding at a time.
+
+Do not transmit LoRa inside the MQTT callback.
+
+Queue the command for processing in loop().
+
+==================================================
+8. COMMAND QUEUE
+==================================================
+
+Maintain:
+
+bool commandPending
+
+String activePacket
+String activeDestination
+
+uint32_t activeCommandId
+
+uint8_t txAttempts
+
+unsigned long nextAttemptAt
+
+When a command is accepted:
+
+1. Save the complete original JSON.
+2. Save destination.
+3. Save command ID.
+4. Reset retry counter.
+5. Mark commandPending true.
+6. Publish queued status.
+
+Example MQTT status:
+
+Topic:
+
+lorabridge/ack/floor5
+
+Payload:
+
+{
+  "id": 123,
+  "to": "floor5",
+  "status": "queued",
+  "attempts": 0
+}
+
+If another command is pending, reject the new
+command and publish status "busy".
+
+==================================================
+9. LORA TRANSMISSION
+==================================================
+
+Use:
+
+radio.transmit(activePacket);
+
+Transmit the exact original command JSON.
+
+Do not automatically add routing fields.
+
+The destination node handles missing origin
+and path fields.
+
+Keep the command ID unchanged during retries.
+
+Print:
+
+- Destination
+- Command ID
+- Attempt number
+- JSON payload
+- RadioLib transmission result
+
+==================================================
+10. RETRY MECHANISM
+==================================================
+
+Maximum transmission attempts:
+
+3
+
+ACK timeout:
+
+5000 milliseconds.
+
+Use:
+
+const uint8_t MAX_TX_ATTEMPTS = 3;
+const uint32_t ACK_TIMEOUT_MS = 5000;
+
+Behavior:
+
+Attempt 1:
+Transmit immediately.
+
+If no ACK within 5 seconds:
+Transmit attempt 2.
+
+If no ACK within another 5 seconds:
+Transmit attempt 3.
+
+If no ACK within another 5 seconds:
+Report timeout.
+
+All attempts must use the same command ID
+and the exact same JSON payload.
+
+If a matching ACK arrives:
+
+- Cancel remaining retries.
+- Clear pending command.
+- Clear active packet.
+- Clear active destination.
+- Reset retry counters.
+
+Do not use delay() for retry timing.
+
+==================================================
+11. ACK RECEPTION
+==================================================
+
+Recognize LoRa packets with:
+
+"type": "ack"
+
+Example LoRa ACK:
+
+{
+  "type": "ack",
+  "id": 123,
+  "from": "floor5",
+  "to": "bridge",
+  "origin": "bridge",
+  "status": "accepted",
+  "path": ["bridge", "floor5"],
+  "ackPos": 0
+}
+
+Validate:
+
+- Sender name
+- Command ID
+- Destination must be "bridge"
+
+An ACK matches the outstanding command when:
+
+commandPending == true
+
+AND
+
+ackId == activeCommandId
+
+AND
+
+from == activeDestination
+
+When matching:
+
+1. Publish the ACK to MQTT.
+2. Cancel the retry sequence.
+3. Clear the pending command.
+
+Unmatched valid ACKs must still be published
+for monitoring, as in the existing firmware.
+
+==================================================
+12. CLEAN MQTT ACK
+==================================================
+
+IMPORTANT:
+
+The MQTT ACK must NOT contain mesh routing data.
+
+Do not publish the complete LoRa ACK JSON.
+
+Instead, create a new JSON document.
+
+Use:
+
+JsonDocument mqttAck;
+
+mqttAck["type"] = "ack";
+mqttAck["id"] = ackId;
+mqttAck["from"] = from;
+mqttAck["status"] = doc["status"] | "accepted";
+
+Serialize this new document.
+
+Example:
+
+Topic:
+
+lorabridge/ack/floor5
+
+Payload:
+
+{
+  "type": "ack",
+  "id": 123,
+  "from": "floor5",
+  "status": "accepted"
+}
+
+Do not include:
+
+path
+ackPos
+origin
+hops
+
+Keep the complete original LoRa ACK available
+for serial debugging.
+
+==================================================
+13. COMMAND STATUS MESSAGES
+==================================================
+
+Publish command statuses to:
+
+lorabridge/ack/<destination>
+
+Supported statuses:
+
+queued
+busy
+timeout
+
+Example:
+
+{
+  "id": 123,
+  "to": "floor1",
+  "status": "timeout",
+  "attempts": 3
+}
+
+Do not add mesh routing information.
+
+The existing design uses the same MQTT topic
+for command status messages and ACK messages.
+
+Preserve this behavior.
+
+==================================================
+14. HEARTBEAT RECEPTION
+==================================================
+
+Recognize:
+
+"type": "heartbeat"
+
+Example:
+
+{
+  "type": "heartbeat",
+  "node": "floor5",
+  "status": "online"
+}
+
+Validate:
+
+- Node name
+- Status must be "online"
+
+Publish the original heartbeat JSON to:
+
+lorabridge/rx/floor5
+
+Do not modify the heartbeat payload.
+
+==================================================
+15. MESH COMMAND RECEPTION
+==================================================
+
+The bridge may receive commands repeated
+by mesh nodes.
+
+Example:
+
+{
+  "to": "floor1",
+  "id": 123,
+  "cmd": "pulse",
+  "relay": 1,
+  "duration": 0.25,
+  "path": ["bridge", "floor5"],
+  "hops": 1
+}
+
+Recognize incoming packets containing:
+
+doc["cmd"].is<const char*>()
+
+Validate the destination.
+
+Print mesh debugging information:
+
+- Destination
+- Forwarded command detected
+- Route
+
+Example serial output:
+
+[MESH] Command detected
+[MESH] Destination: floor1
+[MESH] Forwarded command detected
+[MESH] Route: bridge -> floor5
+[MESH] Command ignored by bridge
+
+IMPORTANT:
+
+The bridge must NOT repeat these commands.
+
+The bridge must NOT publish these commands
+to MQTT.
+
+The bridge must NOT treat them as telemetry.
+
+The bridge must NOT report:
+
+[RX] Missing or invalid sender
+
+for valid forwarded mesh commands.
+
+All received command packets are ignored
+after logging, matching the current firmware.
+
+==================================================
+16. ORDINARY TELEMETRY
+==================================================
+
+For messages that are not:
+
+- ACK
+- Heartbeat
+- Mesh command
+
+Read the sender from:
+
+doc["from"]
+
+Validate the node name.
+
+Publish the original JSON to:
+
+lorabridge/rx/<node>
+
+Example:
+
+{
+  "from": "floor5",
+  "temperature": 22.5
+}
+
+Topic:
+
+lorabridge/rx/floor5
+
+Do not modify the telemetry JSON.
+
+==================================================
+17. MAIN LOOP
+==================================================
+
+The main loop must:
+
+1. Service ArduinoOTA.
+2. Exit normal processing if OTA is active.
+3. Maintain WiFi.
+4. Maintain MQTT connection.
+5. Process MQTT messages.
+6. Receive LoRa packets.
+7. Process pending commands and retries.
+8. Service ArduinoOTA again.
+
+Preserve this execution order.
+
+==================================================
+18. DEBUG OUTPUT
+==================================================
+
+Serial baud rate:
+
+115200.
+
+Print diagnostics for:
+
+- WiFi connection
+- IP address
+- OTA initialization
+- LoRa initialization
+- MQTT connection
+- MQTT subscriptions
+- MQTT commands
+- LoRa transmissions
+- ACK reception
+- Clean MQTT ACK publication
+- Mesh commands
+- Heartbeats
+- Telemetry
+- Retry attempts
+- Timeouts
+
+==================================================
+19. IMPORTANT REQUIREMENTS
+==================================================
+
+Generate complete, compilable source code.
+
+Do not provide pseudocode.
+
+Do not omit any functions.
+
+Do not change the hardware wiring.
+
+Do not change the LoRa radio parameters.
+
+Do not change the MQTT topics.
+
+Do not change the ACK JSON structure.
+
+Do not add route information to MQTT.
+
+Do not introduce LoRaWAN.
+
+Do not implement mesh repeating in the bridge.
+
+Do not replace the existing retry mechanism
+with a different protocol.
+
+Do not change the existing OTA behavior.
+
+Do not add unnecessary features.
+
+The firmware must remain compatible with the
+Seeed LoRa-E5 Mini mesh node firmware.
+
+The existing implementation has successfully
+demonstrated:
+
+- MQTT command reception
+- Direct relay command to Floor5
+- ACK reception
+- Clean MQTT ACK publication
+- Three transmission attempts
+- Mesh command recognition
+- Ignoring forwarded commands
+- Timeout reporting for nonexistent Floor1
+
+Generate the complete platformio.ini and main.cpp.

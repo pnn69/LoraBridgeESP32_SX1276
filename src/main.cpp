@@ -83,7 +83,7 @@ const uint32_t LORA_RX_TIMEOUT_MS = 1000;
 // ==========================================================
 
 const uint8_t MAX_TX_ATTEMPTS = 3;
-const uint32_t ACK_TIMEOUT_MS = 2000;
+const uint32_t ACK_TIMEOUT_MS = 5000;
 
 // ==========================================================
 // NETWORK OBJECTS
@@ -556,99 +556,119 @@ void processPendingCommand()
 
 // ==========================================================
 // ACK PROCESSING
+// LoRa ACK keeps routing information.
+// MQTT ACK contains only essential information.
 // ==========================================================
 
 void processAck(JsonDocument& doc,
                 const String& packet)
 {
-  const char* from = doc["from"];
+    const char* from = doc["from"];
 
-  if (!validNodeName(from))
-  {
-    debug("[ACK] Invalid sender");
-    return;
-  }
-
-  if (!doc["id"].is<uint32_t>())
-  {
-    debug("[ACK] Invalid command ID");
-    return;
-  }
-
-  uint32_t ackId = doc["id"].as<uint32_t>();
-
-  const char* destination = doc["to"];
-
-  if (destination == nullptr ||
-      String(destination) != "bridge")
-  {
-    debug("[ACK] ACK is not addressed to bridge");
-    return;
-  }
-
-  debug("");
-  debug("========== LORA ACK ==========");
-
-  debug("[ACK] Sender: " + String(from));
-  debug("[ACK] ID: " + String(ackId));
-  debug("[ACK] Payload: " + packet);
-
-  String ackTopic = String(TOPIC_ACK_PREFIX) + from;
-
-  // Check whether ACK matches our outstanding command
-  bool matchingAck =
-    commandPending &&
-    ackId == activeCommandId &&
-    String(from) == activeDestination;
-
-  if (matchingAck)
-  {
-    debug("[ACK] Matching ACK received");
-    debug("[ACK] Command accepted by node");
-
-    // Publish the original ACK JSON
-    if (mqtt.connected())
+    if (!validNodeName(from))
     {
-      if (mqtt.publish(
-            ackTopic.c_str(),
-            packet.c_str(),
-            false))
-      {
-        debug("[MQTT] ACK published: " + ackTopic);
-      }
-      else
-      {
-        debug("[MQTT] ACK publish failed");
-      }
+        debug("[ACK] Invalid sender");
+        return;
     }
 
-    // Stop retries
-    commandPending = false;
-
-    activePacket = "";
-    activeDestination = "";
-
-    txAttempts = 0;
-    nextAttemptAt = 0;
-
-    debug("[COMMAND] Retry sequence cancelled");
-  }
-  else
-  {
-    debug("[ACK] ACK does not match pending command");
-
-    // Still publish it for monitoring
-    if (mqtt.connected())
+    if (!doc["id"].is<uint32_t>())
     {
-      mqtt.publish(
-        ackTopic.c_str(),
-        packet.c_str(),
-        false
-      );
+        debug("[ACK] Invalid command ID");
+        return;
     }
-  }
 
-  debug("==============================");
+    uint32_t ackId = doc["id"].as<uint32_t>();
+
+    const char* destination = doc["to"];
+
+    if (destination == nullptr ||
+        String(destination) != "bridge")
+    {
+        debug("[ACK] ACK is not addressed to bridge");
+        return;
+    }
+
+    debug("");
+    debug("========== LORA ACK ==========");
+
+    debug("[ACK] Sender: " + String(from));
+    debug("[ACK] ID: " + String(ackId));
+    debug("[ACK] Payload: " + packet);
+
+    String ackTopic = String(TOPIC_ACK_PREFIX) + from;
+
+    // ======================================================
+    // CREATE CLEAN MQTT ACK
+    // ======================================================
+
+    JsonDocument mqttAck;
+
+    mqttAck["type"] = "ack";
+    mqttAck["id"] = ackId;
+    mqttAck["from"] = from;
+    mqttAck["status"] = doc["status"] | "accepted";
+
+    String mqttPayload;
+    serializeJson(mqttAck, mqttPayload);
+
+    // ======================================================
+    // CHECK MATCHING COMMAND
+    // ======================================================
+
+    bool matchingAck =
+        commandPending &&
+        ackId == activeCommandId &&
+        String(from) == activeDestination;
+
+    if (matchingAck)
+    {
+        debug("[ACK] Matching ACK received");
+        debug("[ACK] Command accepted by node");
+
+        // Publish clean ACK to MQTT
+        if (mqtt.connected())
+        {
+            if (mqtt.publish(
+                    ackTopic.c_str(),
+                    mqttPayload.c_str(),
+                    false))
+            {
+                debug("[MQTT] ACK published: " + ackTopic);
+                debug("[MQTT] Payload: " + mqttPayload);
+            }
+            else
+            {
+                debug("[MQTT] ACK publish failed");
+            }
+        }
+
+        // Stop retries
+        commandPending = false;
+
+        activePacket = "";
+        activeDestination = "";
+
+        txAttempts = 0;
+        nextAttemptAt = 0;
+
+        debug("[COMMAND] Retry sequence cancelled");
+    }
+    else
+    {
+        debug("[ACK] ACK does not match pending command");
+
+        // Still publish clean ACK for monitoring
+        if (mqtt.connected())
+        {
+            mqtt.publish(
+                ackTopic.c_str(),
+                mqttPayload.c_str(),
+                false
+            );
+        }
+    }
+
+    debug("==============================");
 }
 
 // ==========================================================
@@ -656,102 +676,224 @@ void processAck(JsonDocument& doc,
 // LORA -> MQTT
 // ==========================================================
 
+
+// ==========================================================
+// LORA RECEIVE
+// LORA -> MQTT
+//
+// ACK:
+//   lorabridge/ack/<node>
+//
+// Heartbeat and telemetry:
+//   lorabridge/rx/<node>
+// ==========================================================
+
+// ==========================================================
+// LORA RECEIVE
+// LORA -> MQTT
+//
+// ACK:
+// lorabridge/ack/<node>
+//
+// Heartbeat and telemetry:
+// lorabridge/rx/<node>
+//
+// Mesh commands:
+// Recognized and ignored when originating from bridge
+// ==========================================================
+
 void receiveLoRa()
 {
-  if (otaInProgress || !radioReady)
-    return;
+    if (otaInProgress || !radioReady)
+        return;
 
-  String packet;
+    String packet;
 
-  // Length 0 = automatic packet length detection.
-  // Timeout is in milliseconds.
-  int16_t result = radio.receive(
-    packet,
-    0,
-    LORA_RX_TIMEOUT_MS
-  );
-
-  if (result == RADIOLIB_ERR_RX_TIMEOUT)
-    return;
-
-  if (result != RADIOLIB_ERR_NONE)
-  {
-    debug("[RX] LoRa error: " + String(result));
-    return;
-  }
-
-  debug("");
-  debug("========== LORA RX ==========");
-
-  debug("Payload: " + packet);
-
-  debug("RSSI: " + String(radio.getRSSI()));
-  debug("SNR: " + String(radio.getSNR()));
-
-  if (packet.length() == 0 ||
-      packet.length() > MAX_LORA_PACKET)
-  {
-    debug("[RX] Invalid packet size");
-    return;
-  }
-
-  JsonDocument doc;
-
-  DeserializationError error =
-    deserializeJson(doc, packet);
-
-  if (error)
-  {
-    debug("[RX] Invalid JSON");
-    return;
-  }
-
-  // ACK packets are handled separately
-  const char* type = doc["type"];
-
-  if (type != nullptr && String(type) == "ack")
-  {
-    processAck(doc, packet);
-    return;
-  }
-
-  // Ordinary node telemetry
-  const char* node = doc["from"];
-
-  if (!validNodeName(node))
-  {
-    debug("[RX] Missing or invalid node name");
-    return;
-  }
-
-  String topic = String(TOPIC_RX_PREFIX) + node;
-
-  debug("Publishing MQTT topic: " + topic);
-
-  if (mqtt.connected())
-  {
-    bool published = mqtt.publish(
-      topic.c_str(),
-      packet.c_str(),
-      false
+    int16_t result = radio.receive(
+        packet,
+        0,
+        LORA_RX_TIMEOUT_MS
     );
 
-    if (published)
+    if (result == RADIOLIB_ERR_RX_TIMEOUT)
+        return;
+
+    if (result != RADIOLIB_ERR_NONE)
     {
-      debug("MQTT publish successful");
+        debug("[RX] LoRa error: " + String(result));
+        return;
+    }
+
+    debug("");
+    debug("========== LORA RX ==========");
+
+    debug("Payload: " + packet);
+    debug("RSSI: " + String(radio.getRSSI()));
+    debug("SNR: " + String(radio.getSNR()));
+
+    if (packet.length() == 0 ||
+        packet.length() > MAX_LORA_PACKET)
+    {
+        debug("[RX] Invalid packet size");
+        return;
+    }
+
+    JsonDocument doc;
+
+    DeserializationError error =
+        deserializeJson(doc, packet);
+
+    if (error)
+    {
+        debug("[RX] Invalid JSON");
+        return;
+    }
+
+    const char* type = doc["type"];
+
+    // ======================================================
+    // ACK MESSAGES
+    // ======================================================
+
+    if (type != nullptr && strcmp(type, "ack") == 0)
+    {
+        processAck(doc, packet);
+        return;
+    }
+
+    // ======================================================
+    // HEARTBEAT MESSAGES
+    // ======================================================
+
+    if (type != nullptr && strcmp(type, "heartbeat") == 0)
+    {
+        const char* node = doc["node"];
+
+        if (!validNodeName(node))
+        {
+            debug("[HEARTBEAT] Invalid node name");
+            return;
+        }
+
+        const char* status = doc["status"];
+
+        if (status == nullptr ||
+            strcmp(status, "online") != 0)
+        {
+            debug("[HEARTBEAT] Invalid heartbeat status");
+            return;
+        }
+
+        debug("[HEARTBEAT] Node online: " + String(node));
+
+        String topic = String(TOPIC_RX_PREFIX) + node;
+
+        if (mqtt.connected())
+        {
+            mqtt.publish(
+                topic.c_str(),
+                packet.c_str(),
+                false
+            );
+
+            debug("[MQTT] Heartbeat published: " + topic);
+        }
+        else
+        {
+            debug("[MQTT] Disconnected - heartbeat not forwarded");
+        }
+
+        return;
+    }
+
+    // ======================================================
+    // MESH COMMAND MESSAGES
+    // ======================================================
+
+    if (doc["cmd"].is<const char*>())
+    {
+        const char* destination = doc["to"];
+
+        if (!validNodeName(destination))
+        {
+            debug("[MESH] Invalid command destination");
+            return;
+        }
+
+        debug("[MESH] Command detected");
+        debug("[MESH] Destination: " + String(destination));
+
+        JsonArray path = doc["path"].as<JsonArray>();
+
+        if (!path.isNull())
+        {
+            debug("[MESH] Forwarded command detected");
+
+            String route = "";
+
+            for (JsonVariant node : path)
+            {
+                if (route.length() > 0)
+                    route += " -> ";
+
+                route += node.as<String>();
+            }
+
+            debug("[MESH] Route: " + route);
+        }
+
+        // The bridge does not repeat commands.
+        // Commands returning through the mesh are ignored.
+
+        debug("[MESH] Command ignored by bridge");
+        debug("=============================");
+
+        return;
+    }
+
+    // ======================================================
+    // ORDINARY TELEMETRY
+    // ======================================================
+
+    const char* node = doc["from"];
+
+    if (!validNodeName(node))
+    {
+        debug("[RX] Missing or invalid sender");
+        return;
+    }
+
+    debug("[RX] Telemetry from: " + String(node));
+
+    String topic = String(TOPIC_RX_PREFIX) + node;
+
+    debug("[MQTT] Publishing topic: " + topic);
+
+    if (mqtt.connected())
+    {
+        bool published = mqtt.publish(
+            topic.c_str(),
+            packet.c_str(),
+            false
+        );
+
+        if (published)
+        {
+            debug("[MQTT] Publish successful");
+        }
+        else
+        {
+            debug("[MQTT] Publish failed");
+        }
     }
     else
     {
-      debug("MQTT publish failed");
+        debug("[MQTT] Disconnected - message not forwarded");
     }
-  }
-  else
-  {
-    debug("MQTT disconnected - message not forwarded");
-  }
 
-  debug("=============================");
+    debug("=============================");
 }
+
 
 // ==========================================================
 // SETUP
@@ -808,8 +950,8 @@ void setup()
   }
 
   debug("ACK retry system enabled");
-  debug("Maximum attempts: 3");
-  debug("ACK timeout: 5 seconds");
+  debug("Maximum attempts: " + String(MAX_TX_ATTEMPTS));
+  debug("ACK timeout: " + String(ACK_TIMEOUT_MS / 1000.0, 1) + " seconds");
 
   debug("LoRaBridge initialization complete");
 }
@@ -817,7 +959,6 @@ void setup()
 // ==========================================================
 // MAIN LOOP
 // ==========================================================
-
 void loop()
 {
   ArduinoOTA.handle();

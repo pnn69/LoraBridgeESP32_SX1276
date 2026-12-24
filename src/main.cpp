@@ -1,31 +1,8 @@
 
-/************************************************************
-   LoRaBridge
-   ESP8266 + RFM95 + MQTT + WiFi + OTA
-
-   MQTT -> LoRa:
-     lorabridge/tx
-
-   LoRa telemetry -> MQTT:
-     lorabridge/rx/<node>
-
-   LoRa ACK -> MQTT:
-     lorabridge/ack/<node>
-
-   Bridge status:
-     lorabridge/status
-
-   Features:
-     - ACK recognition
-     - 3 transmission attempts total
-     - 5-second ACK timeout
-     - Same command ID on every retry
-     - One outstanding command at a time
-     - Bounded LoRa receive window
-     - WiFi, MQTT and OTA servicing
-
-   Serial port: Debugging only
-************************************************************/
+/*
+ * LoRaBridge ESP8266 + RFM95 + MQTT + OTA
+ * Mailbox integration with RadioHead-compatible binary framing.
+ */
 
 #include <Arduino.h>
 #include <ESP8266WiFi.h>
@@ -35,152 +12,90 @@
 #include <RadioLib.h>
 #include <ArduinoJson.h>
 
-// ==========================================================
-// CONFIGURATION
-// ==========================================================
+// ---------- Configuration ----------
 
-// OTA
 const char* OTAhost = "LoraMqttBridgeA";
-
-// MQTT
 const char* MQTT_SERVER = "192.168.1.11";
 const uint16_t MQTT_PORT = 1883;
 
-// Enter your existing MQTT credentials locally.
-// Do not publish these credentials in shared code.
+// Enter your own credentials here.
 const char* MQTT_USER = "alibabba";
 const char* MQTT_PASSWORD = "sesamopenu";
 
 const char* MQTT_CLIENT_ID = "LoRaBridgeA";
-
-// MQTT topics
 const char* TOPIC_TX = "lorabridge/tx";
 const char* TOPIC_RX_PREFIX = "lorabridge/rx/";
 const char* TOPIC_ACK_PREFIX = "lorabridge/ack/";
 const char* TOPIC_STATUS = "lorabridge/status";
-
-// WiFiManager
 const char* WIFI_AP_NAME = "LoRaBridge-Setup";
-
-// ==========================================================
-// LORA CONFIGURATION
-// Keep existing wiring unchanged
-// CS=15, DIO0=5, RESET=4, DIO1=NC
-// ==========================================================
 
 SX1276 radio = new Module(15, 5, 4, RADIOLIB_NC);
 
 ConfigLoRa_t config;
 
 const size_t MAX_LORA_PACKET = 240;
-
-// Finite receive window.
-// This is bounded blocking, not fully asynchronous.
 const uint32_t LORA_RX_TIMEOUT_MS = 1000;
-
-// ==========================================================
-// RETRY CONFIGURATION
-// ==========================================================
-
 const uint8_t MAX_TX_ATTEMPTS = 3;
 const uint32_t ACK_TIMEOUT_MS = 5000;
-
-// ==========================================================
-// NETWORK OBJECTS
-// ==========================================================
-
-WiFiClient wifiClient;
-PubSubClient mqtt(wifiClient);
-
-WiFiManager wifiManager;
-
-// ==========================================================
-// TIMING
-// ==========================================================
-
-unsigned long lastWiFiAttempt = 0;
-unsigned long lastMQTTAttempt = 0;
 
 const unsigned long WIFI_RETRY_INTERVAL = 10000;
 const unsigned long MQTT_RETRY_INTERVAL = 5000;
 
-// ==========================================================
-// STATE
-// ==========================================================
+// ---------- Globals ----------
+
+WiFiClient wifiClient;
+PubSubClient mqtt(wifiClient);
+WiFiManager wifiManager;
+
+unsigned long lastWiFiAttempt = 0;
+unsigned long lastMQTTAttempt = 0;
 
 bool otaInProgress = false;
 bool radioReady = false;
-
-// One outstanding command
 bool commandPending = false;
 
 String activePacket;
 String activeDestination;
 
 uint32_t activeCommandId = 0;
-
 uint8_t txAttempts = 0;
-
 unsigned long nextAttemptAt = 0;
 
-// ==========================================================
-// DEBUG
-// ==========================================================
+// ---------- Helpers ----------
 
-void debug(const String& message)
-{
-  Serial.println(message);
+void debug(const String& s) {
+  Serial.println(s);
 }
 
-// ==========================================================
-// NODE NAME VALIDATION
-// ==========================================================
-
-bool validNodeName(const char* node)
-{
-  if (node == nullptr)
-    return false;
+bool validNodeName(const char* node) {
+  if (!node) return false;
 
   size_t len = strlen(node);
+  if (!len || len > 32) return false;
 
-  if (len == 0 || len > 32)
-    return false;
-
-  for (size_t i = 0; i < len; i++)
-  {
+  for (size_t i = 0; i < len; ++i) {
     char c = node[i];
 
-    bool valid =
+    if (!(
       (c >= 'a' && c <= 'z') ||
       (c >= 'A' && c <= 'Z') ||
       (c >= '0' && c <= '9') ||
-      c == '_' ||
-      c == '-';
-
-    if (!valid)
+      c == '_' || c == '-'
+    )) {
       return false;
+    }
   }
 
   return true;
 }
 
-// ==========================================================
-// MQTT COMMAND STATUS PUBLISHING
-// ==========================================================
-
 void publishCommandStatus(
   const String& node,
   uint32_t id,
   const char* status,
-  uint8_t attempts)
-{
-  if (!mqtt.connected())
-  {
-    debug("[MQTT] Cannot publish command status");
-    return;
-  }
-
-  String topic = String(TOPIC_ACK_PREFIX) + node;
+  uint8_t attempts
+) {
+  if (!mqtt.connected()) return;
 
   JsonDocument doc;
 
@@ -192,262 +107,118 @@ void publishCommandStatus(
   String payload;
   serializeJson(doc, payload);
 
-  if (mqtt.publish(topic.c_str(), payload.c_str(), false))
-  {
-    debug("[MQTT] Command status published: " + payload);
-  }
-  else
-  {
+  String topic = String(TOPIC_ACK_PREFIX) + node;
+
+  if (!mqtt.publish(topic.c_str(), payload.c_str(), false)) {
     debug("[MQTT] Command status publish failed");
   }
 }
 
-// ==========================================================
-// WIFI SETUP
-// ==========================================================
+// ---------- WiFi ----------
 
-void setupWiFi()
-{
+void setupWiFi() {
   WiFi.mode(WIFI_STA);
   WiFi.hostname(OTAhost);
   WiFi.setAutoReconnect(true);
 
   debug("Starting WiFiManager...");
 
-  if (!wifiManager.autoConnect(WIFI_AP_NAME))
-  {
-    debug("WiFi connection failed");
+  if (!wifiManager.autoConnect(WIFI_AP_NAME)) {
     ESP.restart();
   }
 
-  debug("WiFi connected");
-  debug("IP address: " + WiFi.localIP().toString());
+  debug("WiFi connected: " + WiFi.localIP().toString());
 }
 
-// ==========================================================
-// WIFI RECONNECTION
-// ==========================================================
+void maintainWiFi() {
+  if (WiFi.status() == WL_CONNECTED) return;
 
-void maintainWiFi()
-{
-  if (WiFi.status() == WL_CONNECTED)
+  if (millis() - lastWiFiAttempt < WIFI_RETRY_INTERVAL) {
     return;
-
-  if (millis() - lastWiFiAttempt < WIFI_RETRY_INTERVAL)
-    return;
+  }
 
   lastWiFiAttempt = millis();
-
-  debug("WiFi disconnected. Reconnecting...");
-
   WiFi.reconnect();
 }
 
-// ==========================================================
-// OTA SETUP
-// ==========================================================
+// ---------- OTA ----------
 
-void setup_OTA()
-{
+void setup_OTA() {
   ArduinoOTA.setHostname(OTAhost);
 
-  ArduinoOTA.onStart([]()
-  {
-    debug("OTA update starting");
-
+  ArduinoOTA.onStart([]() {
     otaInProgress = true;
-
     mqtt.disconnect();
-
     radio.sleep();
-
-    debug("MQTT and LoRa stopped for OTA");
+    debug("OTA started");
   });
 
-  ArduinoOTA.onEnd([]()
-  {
-    debug("OTA update completed");
+  ArduinoOTA.onEnd([]() {
+    debug("OTA complete");
   });
 
-  ArduinoOTA.onProgress([](unsigned int progress,
-                           unsigned int total)
-  {
-    if (total > 0)
-    {
-      Serial.printf(
-        "OTA progress: %u%%\r",
-        (progress * 100) / total
-      );
+  ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+    if (total) {
+      Serial.printf("OTA: %u%%\r", (progress * 100) / total);
     }
   });
 
-  ArduinoOTA.onError([](ota_error_t error)
-  {
+  ArduinoOTA.onError([](ota_error_t error) {
     Serial.printf("OTA error: %u\n", error);
     ESP.restart();
   });
 
   ArduinoOTA.begin();
-
-  debug("OTA service started");
-  debug("OTA hostname: " + String(OTAhost));
 }
 
-// ==========================================================
-// MQTT CONNECTION
-// ==========================================================
+// ---------- MQTT ----------
 
-void connectMQTT()
-{
-  if (WiFi.status() != WL_CONNECTED)
-    return;
-
-  if (mqtt.connected())
-    return;
-
-  if (millis() - lastMQTTAttempt < MQTT_RETRY_INTERVAL)
-    return;
-
-  lastMQTTAttempt = millis();
-
-  debug("Connecting to MQTT broker...");
-
-  bool connected;
-
-  if (strlen(MQTT_USER) > 0)
-  {
-    connected = mqtt.connect(
-      MQTT_CLIENT_ID,
-      MQTT_USER,
-      MQTT_PASSWORD,
-      TOPIC_STATUS,
-      0,
-      true,
-      "offline"
-    );
-  }
-  else
-  {
-    connected = mqtt.connect(
-      MQTT_CLIENT_ID,
-      TOPIC_STATUS,
-      0,
-      true,
-      "offline"
-    );
-  }
-
-  if (connected)
-  {
-    debug("MQTT connected");
-
-    mqtt.publish(TOPIC_STATUS, "online", true);
-
-    mqtt.subscribe(TOPIC_TX);
-
-    debug("Subscribed: " + String(TOPIC_TX));
-  }
-  else
-  {
-    debug("MQTT connection failed: " +
-          String(mqtt.state()));
-  }
-}
-
-// ==========================================================
-// MQTT CALLBACK
-// MQTT -> COMMAND QUEUE
-//
-// Do not transmit LoRa here.
-// The main loop handles transmission and retries.
-// ==========================================================
-
-void mqttCallback(char* topic,
-                  byte* payload,
-                  unsigned int length)
-{
-  if (otaInProgress)
-    return;
-
-  if (String(topic) != TOPIC_TX)
-    return;
-
-  debug("");
-  debug("========== MQTT RX ==========");
-
-  debug("Topic: " + String(topic));
-
-  if (length == 0 || length > MAX_LORA_PACKET)
-  {
-    debug("Invalid packet size");
-    return;
-  }
+void mqttCallback(
+  char* topic,
+  byte* payload,
+  unsigned int length
+) {
+  if (otaInProgress || String(topic) != TOPIC_TX) return;
+  if (!length || length > MAX_LORA_PACKET) return;
 
   String packet;
   packet.reserve(length);
 
-  for (unsigned int i = 0; i < length; i++)
-  {
+  for (unsigned int i = 0; i < length; ++i) {
     packet += (char)payload[i];
   }
 
-  debug("Payload: " + packet);
-
   JsonDocument doc;
 
-  DeserializationError error =
-    deserializeJson(doc, packet);
-
-  if (error)
-  {
-    debug("Invalid JSON");
+  if (deserializeJson(doc, packet)) {
+    debug("[MQTT] Invalid JSON");
     return;
   }
 
   const char* destination = doc["to"];
 
-  if (!validNodeName(destination))
-  {
-    debug("Missing or invalid destination");
-    return;
-  }
-
-  if (!doc["id"].is<uint32_t>())
-  {
-    debug("Missing or invalid command ID");
+  if (!validNodeName(destination) ||
+      !doc["id"].is<uint32_t>()) {
+    debug("[MQTT] Invalid destination or ID");
     return;
   }
 
   uint32_t id = doc["id"].as<uint32_t>();
 
-  // Only one outstanding command supported
-  if (commandPending)
-  {
-    debug("[COMMAND] Another command is already pending");
-
+  if (commandPending) {
     publishCommandStatus(
-      String(destination),
-      id,
-      "busy",
-      0
+      String(destination), id, "busy", 0
     );
-
     return;
   }
 
-  // Queue command
   activePacket = packet;
   activeDestination = String(destination);
   activeCommandId = id;
 
   txAttempts = 0;
   nextAttemptAt = 0;
-
   commandPending = true;
-
-  debug("[COMMAND] Queued");
-  debug("[COMMAND] Destination: " + activeDestination);
-  debug("[COMMAND] ID: " + String(activeCommandId));
 
   publishCommandStatus(
     activeDestination,
@@ -456,81 +227,85 @@ void mqttCallback(char* topic,
     0
   );
 
-  debug("=============================");
+  debug("[COMMAND] Queued: " + activePacket);
 }
 
-// ==========================================================
-// SEND COMMAND
-// ==========================================================
-
-void transmitPendingCommand()
-{
-  if (!commandPending || otaInProgress || !radioReady)
+void connectMQTT() {
+  if (WiFi.status() != WL_CONNECTED || mqtt.connected()) {
     return;
+  }
 
-  txAttempts++;
+  if (millis() - lastMQTTAttempt < MQTT_RETRY_INTERVAL) {
+    return;
+  }
 
-  debug("");
-  debug("========== LORA COMMAND TX ==========");
+  lastMQTTAttempt = millis();
 
-  debug("[COMMAND] Destination: " + activeDestination);
-  debug("[COMMAND] ID: " + String(activeCommandId));
+  bool ok;
 
-  debug("[TX] Attempt " +
-        String(txAttempts) +
-        " of " +
-        String(MAX_TX_ATTEMPTS));
+  if (strlen(MQTT_USER)) {
+    ok = mqtt.connect(
+      MQTT_CLIENT_ID,
+      MQTT_USER,
+      MQTT_PASSWORD,
+      TOPIC_STATUS,
+      0,
+      true,
+      "offline"
+    );
+  } else {
+    ok = mqtt.connect(
+      MQTT_CLIENT_ID,
+      TOPIC_STATUS,
+      0,
+      true,
+      "offline"
+    );
+  }
 
-  debug("[TX] Payload: " + activePacket);
+  if (ok) {
+    mqtt.publish(TOPIC_STATUS, "online", true);
+    mqtt.subscribe(TOPIC_TX);
+    debug("[MQTT] Connected");
+  } else {
+    debug("[MQTT] Connect failed: " + String(mqtt.state()));
+  }
+}
+
+// ---------- MQTT -> LoRa ----------
+
+void transmitPendingCommand() {
+  if (!commandPending || otaInProgress || !radioReady) {
+    return;
+  }
+
+  ++txAttempts;
+
+  debug(
+    "[TX] Attempt " + String(txAttempts) +
+    ": " + activePacket
+  );
 
   int16_t result = radio.transmit(activePacket);
 
-  debug("[TX] LoRa result: " + String(result));
+  debug("[TX] Result: " + String(result));
 
-  if (result == RADIOLIB_ERR_NONE)
-  {
-    debug("[TX] Transmission successful");
-  }
-  else
-  {
-    debug("[TX] Transmission failed");
-  }
-
-  // Wait 5 seconds for ACK before next attempt.
   nextAttemptAt = millis() + ACK_TIMEOUT_MS;
-
-  debug("[ACK] Waiting " + String(ACK_TIMEOUT_MS / 1000.0, 1) + " seconds for ACK");
-
-  debug("=====================================");
 }
 
-// ==========================================================
-// RETRY SCHEDULER
-// ==========================================================
+void processPendingCommand() {
+  if (!commandPending || otaInProgress) return;
 
-void processPendingCommand()
-{
-  if (!commandPending || otaInProgress)
-    return;
-
-  // First transmission
-  if (txAttempts == 0)
-  {
+  if (!txAttempts) {
     transmitPendingCommand();
     return;
   }
 
-  // Wait until ACK deadline
-  if ((int32_t)(millis() - nextAttemptAt) < 0)
+  if ((int32_t)(millis() - nextAttemptAt) < 0) {
     return;
+  }
 
-  // All attempts completed
-  if (txAttempts >= MAX_TX_ATTEMPTS)
-  {
-    debug("");
-    debug("[ACK] No ACK received after 3 attempts");
-    debug("[COMMAND] Command timed out");
-
+  if (txAttempts >= MAX_TX_ATTEMPTS) {
     publishCommandStatus(
       activeDestination,
       activeCommandId,
@@ -539,379 +314,421 @@ void processPendingCommand()
     );
 
     commandPending = false;
-
     activePacket = "";
     activeDestination = "";
+    return;
+  }
 
-    debug("[COMMAND] Pending command cleared");
+  transmitPendingCommand();
+}
+
+// ---------- ACK processing ----------
+
+void processAck(JsonDocument& doc, const String& packet) {
+  const char* from = doc["from"];
+  const char* destination = doc["to"];
+
+  if (!validNodeName(from) ||
+      !doc["id"].is<uint32_t>() ||
+      !destination ||
+      strcmp(destination, "bridge")) {
+    return;
+  }
+
+  uint32_t id = doc["id"].as<uint32_t>();
+
+  debug("[ACK] " + packet);
+
+  JsonDocument clean;
+
+  clean["type"] = "ack";
+  clean["id"] = id;
+  clean["from"] = from;
+  clean["status"] = doc["status"] | "accepted";
+
+  String payload;
+  String topic = String(TOPIC_ACK_PREFIX) + from;
+
+  serializeJson(clean, payload);
+
+  if (mqtt.connected()) {
+    mqtt.publish(topic.c_str(), payload.c_str(), false);
+  }
+
+  if (commandPending &&
+      id == activeCommandId &&
+      String(from) == activeDestination) {
+
+    commandPending = false;
+    activePacket = "";
+    activeDestination = "";
+    txAttempts = 0;
+    nextAttemptAt = 0;
+
+    debug("[ACK] Matching command ACK; retries cancelled");
+  }
+}
+
+// ---------- Mailbox duplicate cache ----------
+
+const uint8_t MAILBOX_CACHE_SIZE = 16;
+
+uint32_t mailboxIds[MAILBOX_CACHE_SIZE] = {};
+uint8_t mailboxCacheIndex = 0;
+
+bool mailboxMessageSeen(uint32_t id) {
+  for (uint8_t i = 0; i < MAILBOX_CACHE_SIZE; ++i) {
+    if (mailboxIds[i] == id) return true;
+  }
+
+  return false;
+}
+
+void rememberMailboxMessage(uint32_t id) {
+  mailboxIds[mailboxCacheIndex] = id;
+
+  mailboxCacheIndex =
+    (mailboxCacheIndex + 1) % MAILBOX_CACHE_SIZE;
+}
+
+// ---------- RadioHead ACK ----------
+
+int16_t sendRadioHeadMailboxAck(const String& json);
+
+// ---------- Mailbox message processing ----------
+
+void processMailboxMessage(
+  JsonDocument& doc,
+  bool radioHeadMailbox
+) {
+  const char* from = doc["from"] | "";
+  const char* origin = doc["origin"] | "";
+  const char* to = doc["to"] | "";
+  const char* cmd = doc["cmd"] | "";
+
+  if (
+    strcmp(from, "mailbox") ||
+    strcmp(origin, "mailbox") ||
+    strcmp(to, "bridge") ||
+    (
+      strcmp(cmd, "mail") &&
+      strcmp(cmd, "open_door") &&
+      strcmp(cmd, "heartbeat")
+    )
+  ) {
+    debug("[MAILBOX] Invalid addressing/command");
+    return;
+  }
+
+  if (
+    !doc["id"].is<uint32_t>() ||
+    !doc["count"].is<uint8_t>() ||
+    doc["battery_mv"].is<int32_t>()
+  ) {
+    debug("[MAILBOX] Invalid ID/count/battery");
+    return;
+  }
+
+  uint32_t id = doc["id"].as<uint32_t>();
+
+  if (!id) return;
+
+  JsonArray path = doc["path"].as<JsonArray>();
+
+  if (
+    path.isNull() ||
+    path.size() < 1 ||
+    path.size() > 6 ||
+    path[0].as<String>() != "mailbox"
+  ) {
+    debug("[MAILBOX] Invalid path");
+    return;
+  }
+
+  for (JsonVariant item : path) {
+    if (!validNodeName(item.as<const char*>())) {
+      debug("[MAILBOX] Invalid path node");
+      return;
+    }
+  }
+
+  if (!mailboxMessageSeen(id)) {
+    // Handle mailbox door-opening request.
+    if (!strcmp(cmd, "open_door")) {
+      const char* doorTopic = "domoticz/out";
+      const char* doorPayload = "{\"idx\":12,\"nvalue\":1}";
+
+      debug("[MAILBOX] Open door request received");
+
+      if (!mqtt.publish(doorTopic, doorPayload, false)) {
+        debug("[MAILBOX] Domoticz publish failed; no ACK");
+        return;
+      }
+
+      debug("[MAILBOX] Domoticz door command published");
+    }    
+    if (!mqtt.connected()) {
+      debug("[MAILBOX] MQTT offline; no ACK");
+      return;
+    }
+
+    String topic = String(TOPIC_RX_PREFIX) + "mailbox";
+    String payload;
+
+    serializeJson(doc, payload);
+
+    if (!mqtt.publish(topic.c_str(), payload.c_str(), false)) {
+      debug("[MAILBOX] MQTT publish failed; no ACK");
+      return;
+    }
+
+    rememberMailboxMessage(id);
+
+    debug("[MAILBOX] Published: " + payload);
+  } else {
+    debug("[MAILBOX] Duplicate; MQTT publish skipped");
+  }
+
+  JsonDocument ack;
+
+  ack["type"] = "ack";
+  ack["id"] = id;
+  ack["from"] = "bridge";
+  ack["to"] = "mailbox";
+  ack["origin"] = "mailbox";
+  ack["status"] = "accepted";
+
+  JsonArray ackPath = ack["path"].to<JsonArray>();
+
+  for (JsonVariant item : path) {
+    ackPath.add(item.as<const char*>());
+  }
+
+  ack["ackPos"] = (int)ackPath.size() - 1;
+
+  String ackPayload;
+  serializeJson(ack, ackPayload);
+
+  debug("[MAILBOX] ACK TX: " + ackPayload);
+
+  int16_t result;
+
+  if (radioHeadMailbox) {
+    result = sendRadioHeadMailboxAck(ackPayload);
+  } else {
+    result = radio.transmit(ackPayload);
+  }
+
+  debug("[MAILBOX] ACK result: " + String(result));
+}
+
+// ---------- RadioHead packet framing ----------
+
+bool extractRadioHeadMailbox(
+  const String& raw,
+  String& json
+) {
+  if (
+    raw.length() < 6 ||
+    (uint8_t)raw[0] != 0xFF ||
+    (uint8_t)raw[1] != 0xFF ||
+    (uint8_t)raw[2] != 0x00 ||
+    (uint8_t)raw[3] != 0x00 ||
+    raw[4] != '{'
+  ) {
+    return false;
+  }
+
+  json = raw.substring(4);
+
+  JsonDocument probe;
+
+  if (deserializeJson(probe, json)) {
+    return false;
+  }
+
+  const char* from = probe["from"] | "";
+  const char* origin = probe["origin"] | "";
+  const char* to = probe["to"] | "";
+
+  return
+    strcmp(from, "mailbox") == 0 &&
+    strcmp(origin, "mailbox") == 0 &&
+    strcmp(to, "bridge") == 0;
+}
+
+int16_t sendRadioHeadMailboxAck(const String& json) {
+  if (json.length() + 4 > MAX_LORA_PACKET) {
+    return -1;
+  }
+
+  uint8_t raw[MAX_LORA_PACKET];
+
+  raw[0] = 0xFF;
+  raw[1] = 0xFF;
+  raw[2] = 0x00;
+  raw[3] = 0x00;
+
+  memcpy(raw + 4, json.c_str(), json.length());
+
+  return radio.transmit(raw, json.length() + 4);
+}
+
+// ---------- LoRa receive ----------
+
+void receiveLoRa() {
+  if (otaInProgress || !radioReady) return;
+
+  // Use a binary buffer: RadioHead headers contain zero bytes.
+  uint8_t raw[256] = {0};
+
+  int16_t result = radio.receive(
+    raw,
+    sizeof(raw) - 1,
+    LORA_RX_TIMEOUT_MS
+  );
+
+  if (result == RADIOLIB_ERR_RX_TIMEOUT) {
+    return;
+  }
+
+  if (result != RADIOLIB_ERR_NONE) {
+    debug("[RX] Error: " + String(result));
+    return;
+  }
+
+  size_t rawLen = radio.getPacketLength();
+
+  if (rawLen == 0 || rawLen >= sizeof(raw)) {
+    debug("[RX] Invalid packet length: " + String(rawLen));
+    return;
+  }
+
+  debug("[RX] Raw length: " + String(rawLen));
+
+  String hex;
+
+  for (size_t i = 0; i < rawLen; ++i) {
+    char buf[5];
+    snprintf(buf, sizeof(buf), "%02X ", raw[i]);
+    hex += buf;
+  }
+
+  debug("[RX] HEX: " + hex);
+
+  debug(
+    "[RX] RSSI: " + String(radio.getRSSI()) +
+    " SNR: " + String(radio.getSNR())
+  );
+
+  // RadioHead header:
+  // destination, source, ID, flags.
+  bool radioHeadMailbox =
+    rawLen >= 5 &&
+    raw[0] == 0xFF &&
+    raw[1] == 0xFF &&
+    raw[2] == 0x00 &&
+    raw[3] == 0x00 &&
+    raw[4] == '{';
+
+  size_t jsonOffset = radioHeadMailbox ? 4 : 0;
+
+  // JSON starts after the four-byte RadioHead header.
+  raw[rawLen] = 0;
+
+  String packet = String((char*)(raw + jsonOffset));
+
+  if (!packet.length() || packet.length() > MAX_LORA_PACKET) {
+    debug("[RX] Empty or oversized packet");
+    return;
+  }
+
+  if (radioHeadMailbox) {
+    debug("[MAILBOX] RadioHead header removed");
+  }
+
+  debug("[RX] " + packet);
+
+  JsonDocument doc;
+
+  if (deserializeJson(doc, packet)) {
+    debug("[RX] Invalid JSON");
+    return;
+  }
+
+  const char* type = doc["type"];
+
+  // ACK received from another LoRa node.
+  if (type && !strcmp(type, "ack")) {
+    processAck(doc, packet);
+    return;
+  }
+
+  // Heartbeat messages from other nodes.
+  if (type && !strcmp(type, "heartbeat")) {
+    const char* node = doc["node"];
+    const char* status = doc["status"];
+
+    if (!validNodeName(node) || !status ||
+        strcmp(status, "online")) {
+      return;
+    }
+
+    String topic = String(TOPIC_RX_PREFIX) + node;
+
+    if (mqtt.connected()) {
+      mqtt.publish(topic.c_str(), packet.c_str(), false);
+    }
 
     return;
   }
 
-  debug("[ACK] Timeout - retrying command");
-
-  // Retransmit the exact same packet and ID
-  transmitPendingCommand();
-}
-
-// ==========================================================
-// ACK PROCESSING
-// LoRa ACK keeps routing information.
-// MQTT ACK contains only essential information.
-// ==========================================================
-
-void processAck(JsonDocument& doc,
-                const String& packet)
-{
-    const char* from = doc["from"];
-
-    if (!validNodeName(from))
-    {
-        debug("[ACK] Invalid sender");
-        return;
-    }
-
-    if (!doc["id"].is<uint32_t>())
-    {
-        debug("[ACK] Invalid command ID");
-        return;
-    }
-
-    uint32_t ackId = doc["id"].as<uint32_t>();
-
+  // Mailbox messages use the RadioHead application frame.
+  if (doc["cmd"].is<const char*>()) {
     const char* destination = doc["to"];
+    const char* origin = doc["origin"];
 
-    if (destination == nullptr ||
-        String(destination) != "bridge")
-    {
-        debug("[ACK] ACK is not addressed to bridge");
-        return;
+    if (
+      destination &&
+      origin &&
+      !strcmp(destination, "bridge") &&
+      !strcmp(origin, "mailbox")
+    ) {
+      processMailboxMessage(doc, radioHeadMailbox);
+      return;
     }
 
-    debug("");
-    debug("========== LORA ACK ==========");
+    if (!validNodeName(destination)) return;
 
-    debug("[ACK] Sender: " + String(from));
-    debug("[ACK] ID: " + String(ackId));
-    debug("[ACK] Payload: " + packet);
-
-    String ackTopic = String(TOPIC_ACK_PREFIX) + from;
-
-    // ======================================================
-    // CREATE CLEAN MQTT ACK
-    // ======================================================
-
-    JsonDocument mqttAck;
-
-    mqttAck["type"] = "ack";
-    mqttAck["id"] = ackId;
-    mqttAck["from"] = from;
-    mqttAck["status"] = doc["status"] | "accepted";
-
-    String mqttPayload;
-    serializeJson(mqttAck, mqttPayload);
-
-    // ======================================================
-    // CHECK MATCHING COMMAND
-    // ======================================================
-
-    bool matchingAck =
-        commandPending &&
-        ackId == activeCommandId &&
-        String(from) == activeDestination;
-
-    if (matchingAck)
-    {
-        debug("[ACK] Matching ACK received");
-        debug("[ACK] Command accepted by node");
-
-        // Publish clean ACK to MQTT
-        if (mqtt.connected())
-        {
-            if (mqtt.publish(
-                    ackTopic.c_str(),
-                    mqttPayload.c_str(),
-                    false))
-            {
-                debug("[MQTT] ACK published: " + ackTopic);
-                debug("[MQTT] Payload: " + mqttPayload);
-            }
-            else
-            {
-                debug("[MQTT] ACK publish failed");
-            }
-        }
-
-        // Stop retries
-        commandPending = false;
-
-        activePacket = "";
-        activeDestination = "";
-
-        txAttempts = 0;
-        nextAttemptAt = 0;
-
-        debug("[COMMAND] Retry sequence cancelled");
-    }
-    else
-    {
-        debug("[ACK] ACK does not match pending command");
-
-        // Still publish clean ACK for monitoring
-        if (mqtt.connected())
-        {
-            mqtt.publish(
-                ackTopic.c_str(),
-                mqttPayload.c_str(),
-                false
-            );
-        }
-    }
-
-    debug("==============================");
-}
-
-// ==========================================================
-// LORA RECEIVE
-// LORA -> MQTT
-// ==========================================================
-
-
-// ==========================================================
-// LORA RECEIVE
-// LORA -> MQTT
-//
-// ACK:
-//   lorabridge/ack/<node>
-//
-// Heartbeat and telemetry:
-//   lorabridge/rx/<node>
-// ==========================================================
-
-// ==========================================================
-// LORA RECEIVE
-// LORA -> MQTT
-//
-// ACK:
-// lorabridge/ack/<node>
-//
-// Heartbeat and telemetry:
-// lorabridge/rx/<node>
-//
-// Mesh commands:
-// Recognized and ignored when originating from bridge
-// ==========================================================
-
-void receiveLoRa()
-{
-    if (otaInProgress || !radioReady)
-        return;
-
-    String packet;
-
-    int16_t result = radio.receive(
-        packet,
-        0,
-        LORA_RX_TIMEOUT_MS
+    debug(
+      "[MESH] Command ignored by bridge; destination: " +
+      String(destination)
     );
 
-    if (result == RADIOLIB_ERR_RX_TIMEOUT)
-        return;
+    return;
+  }
 
-    if (result != RADIOLIB_ERR_NONE)
-    {
-        debug("[RX] LoRa error: " + String(result));
-        return;
-    }
+  // Forward ordinary node messages to MQTT.
+  const char* node = doc["from"];
 
-    debug("");
-    debug("========== LORA RX ==========");
+  if (!validNodeName(node)) return;
 
-    debug("Payload: " + packet);
-    debug("RSSI: " + String(radio.getRSSI()));
-    debug("SNR: " + String(radio.getSNR()));
+  String topic = String(TOPIC_RX_PREFIX) + node;
 
-    if (packet.length() == 0 ||
-        packet.length() > MAX_LORA_PACKET)
-    {
-        debug("[RX] Invalid packet size");
-        return;
-    }
-
-    JsonDocument doc;
-
-    DeserializationError error =
-        deserializeJson(doc, packet);
-
-    if (error)
-    {
-        debug("[RX] Invalid JSON");
-        return;
-    }
-
-    const char* type = doc["type"];
-
-    // ======================================================
-    // ACK MESSAGES
-    // ======================================================
-
-    if (type != nullptr && strcmp(type, "ack") == 0)
-    {
-        processAck(doc, packet);
-        return;
-    }
-
-    // ======================================================
-    // HEARTBEAT MESSAGES
-    // ======================================================
-
-    if (type != nullptr && strcmp(type, "heartbeat") == 0)
-    {
-        const char* node = doc["node"];
-
-        if (!validNodeName(node))
-        {
-            debug("[HEARTBEAT] Invalid node name");
-            return;
-        }
-
-        const char* status = doc["status"];
-
-        if (status == nullptr ||
-            strcmp(status, "online") != 0)
-        {
-            debug("[HEARTBEAT] Invalid heartbeat status");
-            return;
-        }
-
-        debug("[HEARTBEAT] Node online: " + String(node));
-
-        String topic = String(TOPIC_RX_PREFIX) + node;
-
-        if (mqtt.connected())
-        {
-            mqtt.publish(
-                topic.c_str(),
-                packet.c_str(),
-                false
-            );
-
-            debug("[MQTT] Heartbeat published: " + topic);
-        }
-        else
-        {
-            debug("[MQTT] Disconnected - heartbeat not forwarded");
-        }
-
-        return;
-    }
-
-    // ======================================================
-    // MESH COMMAND MESSAGES
-    // ======================================================
-
-    if (doc["cmd"].is<const char*>())
-    {
-        const char* destination = doc["to"];
-
-        if (!validNodeName(destination))
-        {
-            debug("[MESH] Invalid command destination");
-            return;
-        }
-
-        debug("[MESH] Command detected");
-        debug("[MESH] Destination: " + String(destination));
-
-        JsonArray path = doc["path"].as<JsonArray>();
-
-        if (!path.isNull())
-        {
-            debug("[MESH] Forwarded command detected");
-
-            String route = "";
-
-            for (JsonVariant node : path)
-            {
-                if (route.length() > 0)
-                    route += " -> ";
-
-                route += node.as<String>();
-            }
-
-            debug("[MESH] Route: " + route);
-        }
-
-        // The bridge does not repeat commands.
-        // Commands returning through the mesh are ignored.
-
-        debug("[MESH] Command ignored by bridge");
-        debug("=============================");
-
-        return;
-    }
-
-    // ======================================================
-    // ORDINARY TELEMETRY
-    // ======================================================
-
-    const char* node = doc["from"];
-
-    if (!validNodeName(node))
-    {
-        debug("[RX] Missing or invalid sender");
-        return;
-    }
-
-    debug("[RX] Telemetry from: " + String(node));
-
-    String topic = String(TOPIC_RX_PREFIX) + node;
-
-    debug("[MQTT] Publishing topic: " + topic);
-
-    if (mqtt.connected())
-    {
-        bool published = mqtt.publish(
-            topic.c_str(),
-            packet.c_str(),
-            false
-        );
-
-        if (published)
-        {
-            debug("[MQTT] Publish successful");
-        }
-        else
-        {
-            debug("[MQTT] Publish failed");
-        }
-    }
-    else
-    {
-        debug("[MQTT] Disconnected - message not forwarded");
-    }
-
-    debug("=============================");
+  if (mqtt.connected()) {
+    mqtt.publish(topic.c_str(), packet.c_str(), false);
+  }
 }
 
+// ---------- Setup ----------
 
-// ==========================================================
-// SETUP
-// ==========================================================
-
-void setup()
-{
+void setup() {
   Serial.begin(115200);
   delay(1500);
 
-  Serial.println();
-  Serial.println("================================");
-  Serial.println("       LoRaBridge");
-  Serial.println(" ESP8266 + RFM95 + MQTT + OTA");
-  Serial.println("================================");
+  debug("LoRaBridge + mailbox integration");
 
   setupWiFi();
-
   setup_OTA();
 
   mqtt.setServer(MQTT_SERVER, MQTT_PORT);
@@ -919,7 +736,6 @@ void setup()
   mqtt.setBufferSize(512);
   mqtt.setKeepAlive(30);
 
-  // LoRa configuration
   config.frequency = RADIOLIB_UNIT_KILO(868400);
   config.bandwidth = RADIOLIB_UNIT_KILO(125);
   config.spreadingFactor = 7;
@@ -930,58 +746,38 @@ void setup()
 
   int16_t result = radio.begin(config);
 
-  Serial.print("Radio begin: ");
-  Serial.println(result);
+  debug("Radio begin: " + String(result));
 
-  if (result == RADIOLIB_ERR_NONE)
-  {
+  if (result == RADIOLIB_ERR_NONE) {
     radioReady = true;
-    debug("LoRa radio ready");
-  }
-  else
-  {
+  } else {
     debug("FATAL: LoRa initialization failed");
 
-    while (true)
-    {
+    while (true) {
       ArduinoOTA.handle();
       delay(10);
     }
   }
 
-  debug("ACK retry system enabled");
-  debug("Maximum attempts: " + String(MAX_TX_ATTEMPTS));
-  debug("ACK timeout: " + String(ACK_TIMEOUT_MS / 1000.0, 1) + " seconds");
-
-  debug("LoRaBridge initialization complete");
+  debug("LoRaBridge ready");
 }
 
-// ==========================================================
-// MAIN LOOP
-// ==========================================================
-void loop()
-{
+// ---------- Main loop ----------
+
+void loop() {
   ArduinoOTA.handle();
 
-  if (otaInProgress)
-    return;
+  if (otaInProgress) return;
 
   maintainWiFi();
-
   connectMQTT();
 
-  // Process incoming MQTT commands
-  if (mqtt.connected())
-  {
+  if (mqtt.connected()) {
     mqtt.loop();
   }
 
-  // Listen for ACKs and telemetry
   receiveLoRa();
-
-  // Send or retry pending command
   processPendingCommand();
 
-  // Service OTA again
   ArduinoOTA.handle();
 }

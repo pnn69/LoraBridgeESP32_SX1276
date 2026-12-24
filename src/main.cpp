@@ -12,13 +12,14 @@
 #include <RadioLib.h>
 #include <ArduinoJson.h>
 #include <time.h>
+#include "secrets.h"
 
 const char* OTAhost = "LoraMqttBridgeA";
 const char* MQTT_SERVER = "192.168.1.11";
 const uint16_t MQTT_PORT = 1883;
 const char* MQTT_USER = "alibabba";
-const char* MQTT_PASSWORD = "sesamopenu";
-const char* MQTT_CLIENT_ID = "LoRaBridgeA";
+// const char* MQTT_PASSWORD = "";
+// const char* MQTT_CLIENT_ID = ";
 const char* TOPIC_TX = "lorabridge/tx";
 const char* TOPIC_RX_PREFIX = "lorabridge/rx/";
 const char* TOPIC_ACK_PREFIX = "lorabridge/ack/";
@@ -55,7 +56,7 @@ uint8_t txAttempts = 0;
 unsigned long nextAttemptAt = 0;
 
 // Each radio packet is its own event. No String allocation in the ring buffer.
-const uint8_t LOG_SIZE = 40;
+const uint8_t LOG_SIZE = 20;
 struct RadioEvent {
   unsigned long ms;
   time_t epoch; // 0 means NTP time was unavailable when logged
@@ -198,55 +199,78 @@ void setupNTP() {
   configTime(TIME_ZONE, NTP_SERVER_1, NTP_SERVER_2);
   debug("[NTP] Amsterdam timezone configured; waiting for synchronization");
 }
+
 void handleMessages() {
-  // Stream JSON rather than constructing a large temporary document in RAM.
-  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  server.send(200, "application/json", "");
-  String header = "{\"wifi\":";
-  header += WiFi.status() == WL_CONNECTED ? "true" : "false";
-  header += ",\"ip\":\"" + WiFi.localIP().toString() + "\",\"mqtt\":";
-  header += mqtt.connected() ? "true" : "false";
-  header += ",\"radio\":";
-  header += radioReady ? "true" : "false";
+
+  JsonDocument doc;
+
+  doc["wifi"] = (WiFi.status() == WL_CONNECTED);
+  doc["ip"] = WiFi.localIP().toString();
+  doc["mqtt"] = mqtt.connected();
+  doc["radio"] = radioReady;
+
   time_t now = time(nullptr);
-  header += ",\"localTime\":\"" + amsterdamTime(now) + "\"";
-  header += ",\"uptime\":" + String(millis());
-  header += ",\"heap\":" + String(ESP.getFreeHeap());
-  header += ",\"rx\":" + String(totalRx);
-  header += ",\"tx\":" + String(totalTx) + ",\"messages\":[";
-  server.sendContent(header);
+  doc["localTime"] = amsterdamTime(now);
+
+  doc["uptime"] = millis();
+  doc["heap"] = ESP.getFreeHeap();
+  doc["rx"] = totalRx;
+  doc["tx"] = totalTx;
+
+  JsonArray messages = doc["messages"].to<JsonArray>();
+
   for (uint8_t n = 0; n < eventCount; ++n) {
-    uint8_t index = (eventNext + LOG_SIZE - 1 - n) % LOG_SIZE;
+
+    uint8_t index =
+      (eventNext + LOG_SIZE - 1 - n) % LOG_SIZE;
+
     const RadioEvent& e = events[index];
-    JsonDocument doc;
-    doc["ms"] = e.ms;
-    doc["localTime"] = amsterdamTime(e.epoch);
-    doc["direction"] = e.direction;
-    doc["from"] = e.from;
-    doc["to"] = e.to;
-    doc["command"] = e.command;
-    doc["id"] = e.id;
-    doc["lastHop"] = e.lastHop;
-    doc["route"] = e.route;
-    if (e.hops >= 0) doc["hops"] = e.hops;
-    else doc["hops"] = nullptr;
-    if (e.ackPos >= 0) doc["ackPos"] = e.ackPos;
-    else doc["ackPos"] = nullptr;
-    doc["rssi"] = e.rssi;
-    doc["snr"] = e.snr;
-    doc["mqtt"] = e.mqttStatus;
-    doc["ack"] = e.ackStatus;
-    doc["detail"] = e.detail;
-    doc["payload"] = e.payload;
-    String line;
-    serializeJson(doc, line);
-    if (n) server.sendContent(",");
-    server.sendContent(line);
-    yield();
+
+    JsonObject item = messages.add<JsonObject>();
+
+    item["ms"] = e.ms;
+    item["localTime"] = amsterdamTime(e.epoch);
+
+    item["direction"] = e.direction;
+    item["from"] = e.from;
+    item["to"] = e.to;
+    item["command"] = e.command;
+    item["id"] = e.id;
+    item["lastHop"] = e.lastHop;
+    item["route"] = e.route;
+
+    if (e.hops >= 0) {
+      item["hops"] = e.hops;
+    } else {
+      item["hops"] = nullptr;
+    }
+
+    if (e.ackPos >= 0) {
+      item["ackPos"] = e.ackPos;
+    } else {
+      item["ackPos"] = nullptr;
+    }
+    item["rssi"] = e.rssi;
+    item["snr"] = e.snr;
+
+    item["mqtt"] = e.mqttStatus;
+    item["ack"] = e.ackStatus;
+    item["detail"] = e.detail;
+    item["payload"] = e.payload;
   }
-  server.sendContent("]}");
-  server.sendContent("");
+
+  String response;
+  response.reserve(18000);
+
+  serializeJson(doc, response);
+
+  server.send(
+    200,
+    "application/json; charset=utf-8",
+    response
+  );
 }
+
 void setupWeb() {
   server.on("/", HTTP_GET, []() { server.send_P(200, "text/html", MONITOR_HTML); });
   server.on("/api/messages", HTTP_GET, handleMessages);

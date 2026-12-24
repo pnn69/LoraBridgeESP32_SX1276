@@ -1,13 +1,17 @@
 # LoRaBridge
-## ESP8266 Wi-Fi / MQTT to LoRa Gateway
+## ESP32 TTGO T-Beam / SX1276 Wi-Fi, MQTT and LoRa Gateway
 
-LoRaBridge is a wireless gateway that connects an MQTT-based home automation system to remote LoRa relay nodes. It uses an ESP8266 microcontroller with an RFM95/SX1276 LoRa radio to receive commands over Wi-Fi and MQTT, transmit them over LoRa, receive acknowledgements from remote nodes, and publish telemetry back to MQTT.
+LoRaBridge is an ESP32-based wireless gateway that connects an MQTT-based home automation system to remote LoRa nodes.
 
-The remote nodes are based on the Seeed LoRa-E5 Mini, which uses the STM32WL platform and an integrated LoRa transceiver.
+The gateway uses a **TTGO T-Beam ESP32 development board with an SX1276 LoRa transceiver**. It receives commands over Wi-Fi and MQTT, transmits them over LoRa, receives acknowledgements and telemetry from remote nodes, and forwards messages to MQTT.
 
-The system is designed to provide reliable communication with remote relay nodes without requiring each node to have a Wi-Fi connection.
+The remote nodes are based on the **Seeed LoRa-E5 Mini**, which uses the STM32WL platform and an integrated LoRa transceiver.
 
-This document describes the current implementation, communication protocol, hardware configuration, software architecture, command processing, acknowledgement system, retry mechanism, and planned mesh functionality.
+The system is designed to provide reliable communication with remote devices without requiring every node to have a Wi-Fi connection.
+
+In addition to command transmission and acknowledgement handling, the gateway includes Wi-Fi provisioning, MQTT reconnection, OTA firmware updates, a web monitor, event history and mailbox message forwarding.
+
+This document describes the current gateway hardware, software architecture, communication protocol, command processing, acknowledgement system, mailbox integration, monitoring functionality and planned mesh capabilities.
 
 ---
 
@@ -15,11 +19,11 @@ This document describes the current implementation, communication protocol, hard
 
 The system consists of three main components:
 
-1. **LoRaBridge gateway** – an ESP8266 that connects to Wi-Fi and MQTT and communicates with LoRa nodes.
-2. **LoRa relay nodes** – Seeed LoRa-E5 Mini devices that receive commands, operate relays, and return acknowledgements.
-3. **MQTT broker** – the central message broker that connects the gateway to Home Assistant or other automation systems.
+1. **LoRaBridge gateway** – an ESP32 TTGO T-Beam that connects to Wi-Fi and MQTT and communicates with LoRa nodes.
+2. **LoRa relay nodes** – Seeed LoRa-E5 Mini devices that receive commands, operate relays and return acknowledgements or telemetry.
+3. **MQTT broker** – the central message broker connecting the gateway to Home Assistant and other automation systems.
 
-### 1.1 Communication architecture
+## 1.1 Communication architecture
 
 ```text
                   HOME AUTOMATION
@@ -39,10 +43,12 @@ The system consists of three main components:
                          v
                 +------------------+
                 |    LoRaBridge    |
-                |     ESP8266      |
+                | ESP32 TTGO T-Beam|
                 |                  |
                 |   Wi-Fi / MQTT   |
                 |   RadioLib       |
+                |   Web Monitor    |
+                |   ArduinoOTA     |
                 +------------------+
                          |
                          |
@@ -59,16 +65,16 @@ The system consists of three main components:
       +--------------+        +--------------+
 ```
 
-The gateway acts as the bridge between two different communication networks:
+The gateway bridges two communication networks:
 
 - MQTT over Wi-Fi on the local network.
 - LoRa radio communication between the gateway and remote nodes.
 
-The relay nodes do not need Wi-Fi or direct access to the MQTT broker.
+The relay nodes do not require Wi-Fi or direct access to the MQTT broker.
 
-### 1.2 Main responsibilities
+## 1.2 Main gateway responsibilities
 
-The ESP8266 gateway is responsible for:
+The ESP32 gateway is responsible for:
 
 - Connecting to the configured Wi-Fi network.
 - Providing Wi-FiManager setup when network credentials need to be configured.
@@ -78,8 +84,12 @@ The ESP8266 gateway is responsible for:
 - Transmitting commands over LoRa.
 - Waiting for acknowledgements.
 - Retrying commands when acknowledgements are not received.
-- Publishing acknowledgements and node telemetry to MQTT.
-- Maintaining the ArduinoOTA service for wireless firmware updates.
+- Receiving and forwarding node telemetry.
+- Processing mailbox messages.
+- Publishing mailbox acknowledgements only after successful MQTT delivery.
+- Maintaining gateway status and IP information.
+- Providing a web monitor and message history.
+- Maintaining ArduinoOTA for wireless firmware updates.
 
 The remote nodes are responsible for:
 
@@ -87,54 +97,50 @@ The remote nodes are responsible for:
 - Identifying commands addressed to them.
 - Executing relay operations.
 - Returning acknowledgements.
-- Preventing duplicate commands from being executed.
+- Preventing duplicate command execution.
 - Maintaining a message cache.
 - Supporting repeater forwarding functionality in the node firmware.
 
 ---
 
-# 2. Hardware
+# 2. Gateway hardware
 
-## 2.1 Gateway hardware
+## 2.1 ESP32 TTGO T-Beam
 
-The gateway uses:
+The gateway hardware consists of:
 
-- ESP8266 development board, configured as `esp12e` in PlatformIO.
-- RFM95 LoRa module.
+- ESP32 TTGO T-Beam development board.
 - SX1276 LoRa transceiver.
 - Wi-Fi connection.
 - MQTT connection to the local broker.
 
-### 2.1.1 RFM95 wiring
+The current implementation uses an external `SPIClass` instance configured for VSPI.
 
-The existing wiring is:
+GPS and the T-Beam power-management functionality are not used by the current gateway firmware.
 
-| RFM95 / SX1276 | ESP8266 |
-|---|---|
-| CS / NSS | GPIO15 |
-| DIO0 | GPIO5 |
-| RESET | GPIO4 |
+## 2.2 SX1276 wiring
+
+The current radio pin configuration is:
+
+| SX1276 signal | ESP32 GPIO |
+|---|---:|
+| SCK | GPIO5 |
+| MISO | GPIO19 |
+| MOSI | GPIO27 |
+| CS / NSS | GPIO18 |
+| RESET | GPIO23 |
+| DIO0 | GPIO26 |
 | DIO1 | Not connected |
-| SPI MOSI | Hardware SPI |
-| SPI MISO | Hardware SPI |
-| SPI SCK | Hardware SPI |
-| GND | GND |
-| VCC | Compatible supply for the module |
 
-The RadioLib module definition is:
+The SPI interface is configured using the ESP32 VSPI peripheral.
 
-```cpp
-SX1276 radio = new Module(
-    15,              // CS
-    5,               // DIO0
-    4,               // RESET
-    RADIOLIB_NC      // DIO1
-);
-```
+The radio module definition uses the configured SPI interface and the SX1276 pin assignments.
 
-The radio module must be powered according to its hardware specifications. The antenna should be connected before transmitting.
+The DIO1 interrupt pin is not connected.
 
-## 2.2 Remote node hardware
+The antenna must be connected before transmitting. The radio module must be powered according to the board and transceiver specifications.
+
+## 2.3 Remote node hardware
 
 The remote relay node uses:
 
@@ -143,7 +149,9 @@ The remote relay node uses:
 - Relay driver or relay module.
 - Relay connected to pin D9.
 
-The current node configuration is:
+The node firmware identifies each device using a unique node name.
+
+Example:
 
 ```cpp
 #define NODE_NAME "floor5"
@@ -153,23 +161,21 @@ The current node configuration is:
 #define RELAY_OFF_LEVEL LOW
 ```
 
-The node is identified by its unique `NODE_NAME`.
-
-For example:
+Example node names:
 
 - `floor1`
 - `floor2`
 - `floor5`
 
-Each node should have a unique name so that commands can be addressed to the correct device.
+Each node must have a unique name so that commands and acknowledgements can be associated with the correct device.
 
 ---
 
 # 3. LoRa radio configuration
 
-Both the ESP8266 gateway and the LoRa-E5 nodes must use matching radio parameters.
+The gateway and remote nodes must use matching LoRa physical-layer parameters.
 
-The current configuration is:
+The current gateway configuration is:
 
 | Parameter | Value |
 |---|---|
@@ -181,45 +187,45 @@ The current configuration is:
 | TX power | 14 dBm |
 | Preamble length | 8 symbols |
 
-The gateway uses RadioLib with the SX1276 radio.
+The gateway uses RadioLib with the SX1276 transceiver.
 
-The node uses RadioLib with the STM32WL radio.
+The remote nodes use RadioLib with the STM32WL radio.
 
-Although the two devices use different radio hardware, they communicate using the same LoRa physical-layer settings.
+Although the gateway and nodes use different radio hardware, they communicate using the same LoRa physical-layer settings.
 
-### 3.1 Why matching settings matter
+## 3.1 Matching radio settings
 
 LoRa communication requires the transmitting and receiving devices to agree on the relevant radio parameters.
 
-If the frequency, bandwidth, spreading factor, coding rate, or sync word does not match, communication may fail.
+If the frequency, bandwidth, spreading factor, coding rate or sync word does not match, communication may fail.
 
-For this reason, these settings should be treated as shared system configuration.
+These parameters should therefore be treated as shared system configuration.
 
-The frequency and transmit power must also comply with the applicable regional radio regulations and duty-cycle restrictions.
+The configured transmit power is 14 dBm. Frequency, transmit power, duty cycle and channel use must comply with the applicable regional radio regulations.
 
 ---
 
-# 4. Software architecture
-
-## 4.1 ESP8266 gateway software
+# 4. Gateway software architecture
 
 The gateway is developed using PlatformIO and the Arduino framework.
 
-The main libraries are:
+The main software components are:
 
-| Library | Purpose |
+| Component | Purpose |
 |---|---|
-| RadioLib | LoRa radio communication |
+| RadioLib 8.0.0 | SX1276 LoRa communication |
 | ArduinoJson | JSON parsing and generation |
 | PubSubClient | MQTT communication |
 | WiFiManager | Wi-Fi configuration |
 | ArduinoOTA | Wireless firmware updates |
+| ESP32 Web Server functionality | Web monitor and API |
+| SPI | Communication with the SX1276 |
 
-The gateway firmware combines these services in its main program loop.
+The firmware combines these services in the main program loop.
 
-The main loop is responsible for servicing OTA, Wi-Fi, MQTT, LoRa reception, and pending command processing.
+The main loop is responsible for servicing OTA, Wi-Fi, MQTT, LoRa reception, command processing, mailbox handling and web-server activity.
 
-### 4.1.1 Wi-Fi configuration
+## 4.1 Wi-Fi configuration
 
 WiFiManager provides a configuration access point:
 
@@ -227,29 +233,46 @@ WiFiManager provides a configuration access point:
 LoRaBridge-Setup
 ```
 
-When the gateway needs Wi-Fi configuration, a user can connect to this access point and enter the network credentials.
+When Wi-Fi credentials need to be configured, a user can connect to this access point and enter the network credentials.
 
-Once configured, the gateway connects to the Wi-Fi network and continues operating normally.
+The configured hostname is:
 
-### 4.1.2 MQTT connection
+```text
+LoraMqttBridgeA
+```
 
-The gateway connects to the MQTT broker using its configured IP address:
+After successful configuration, the gateway connects to the Wi-Fi network and continues operating normally.
+
+## 4.2 MQTT connection
+
+The gateway connects to the MQTT broker at:
 
 ```text
 192.168.1.11
 ```
 
-The MQTT username and password are configured locally in the firmware.
+The current MQTT configuration includes:
 
-They should not be committed to a public repository or included in this README.
+| Setting | Value |
+|---|---|
+| Broker | 192.168.1.11 |
+| Port | 1883 |
+| Client ID | `LoRaBridgeA` |
+| Keepalive | 30 seconds |
+| MQTT buffer | 512 bytes |
+| Reconnect interval | 5 seconds |
 
-The MQTT client ID is:
+MQTT credentials are configured locally and should not be committed to a public repository.
+
+Sensitive values should be kept in a separate configuration file such as:
 
 ```text
-LoRaBridgeA
+include/secrets.h
 ```
 
-### 4.1.3 OTA updates
+A template file can be provided in the repository without real credentials.
+
+## 4.3 OTA updates
 
 ArduinoOTA allows firmware to be uploaded over Wi-Fi without connecting a programming cable.
 
@@ -261,7 +284,7 @@ LoraMqttBridgeA
 
 OTA handling is called regularly from the main loop.
 
-During an OTA update, normal MQTT and LoRa operations are suspended to avoid interference with the firmware update.
+Normal gateway activity should be suspended or handled safely during an OTA update to avoid interfering with the firmware upload.
 
 ---
 
@@ -269,7 +292,7 @@ During an OTA update, normal MQTT and LoRa operations are suspended to avoid int
 
 MQTT is the interface between the gateway and the home automation system.
 
-The gateway uses separate topics for commands, node telemetry, acknowledgements, and gateway status.
+The gateway uses separate topics for commands, node telemetry, acknowledgements and gateway status.
 
 ## 5.1 MQTT topics
 
@@ -278,7 +301,8 @@ The gateway uses separate topics for commands, node telemetry, acknowledgements,
 | `lorabridge/tx` | MQTT → Gateway | Commands for remote nodes |
 | `lorabridge/rx/<node>` | Gateway → MQTT | Telemetry received from a node |
 | `lorabridge/ack/<node>` | Gateway → MQTT | Acknowledgements and command status |
-| `lorabridge/status` | Gateway → MQTT | Gateway connection and status information |
+| `lorabridge/status` | Gateway → MQTT | Gateway connection and status |
+| `lorabridge/ip` | Gateway → MQTT | Gateway IP information |
 
 The `<node>` part is replaced by the actual node name.
 
@@ -289,11 +313,11 @@ lorabridge/rx/floor5
 lorabridge/ack/floor5
 ```
 
-MQTT topics do not need to be manually created. They are used automatically when a client publishes or subscribes to them.
+MQTT topics do not need to be manually created. They are used automatically when a client publishes or subscribes.
 
 ## 5.2 Sending a command
 
-To control a relay, an MQTT client publishes a JSON message to:
+An MQTT client publishes a JSON message to:
 
 ```text
 lorabridge/tx
@@ -321,19 +345,19 @@ The fields have the following meanings:
 | `relay` | Relay number |
 | `duration` | Relay activation time in seconds |
 
-The gateway validates the incoming command and stores it for transmission.
+The gateway validates the incoming command and places it in its command-processing state.
 
-The original JSON packet is forwarded over LoRa without reconstructing its contents.
+The original command packet is preserved for LoRa transmission. The gateway does not unnecessarily reconstruct the JSON contents.
 
-This keeps the command format consistent between MQTT and the remote node.
+The maximum application payload is 240 bytes. Incoming data must be checked against the available packet and buffer sizes.
 
-### 5.2.1 Command identifiers
+## 5.3 Command identifiers
 
 Every command should have a unique ID.
 
-The ID allows the gateway to identify which acknowledgement belongs to which command.
+The ID allows the gateway and node to identify which acknowledgement belongs to which command.
 
-For example:
+Example:
 
 ```json
 {
@@ -347,9 +371,9 @@ For example:
 
 The next command uses a different ID.
 
-The ID should not be reused while a previous command with the same ID could still be present in the node's duplicate-protection cache.
+IDs should not be reused while a previous command with the same ID could still be present in the node's duplicate-protection cache.
 
-## 5.3 Node telemetry
+## 5.4 Node telemetry
 
 Nodes can send JSON messages back to the gateway.
 
@@ -366,21 +390,60 @@ Example:
 
 The gateway reads the `from` field to identify the sending node.
 
-It then publishes the original JSON payload to:
+It publishes the original JSON payload to:
 
 ```text
 lorabridge/rx/floor1
 ```
 
-This allows Home Assistant and other MQTT clients to subscribe to individual node telemetry.
-
-The gateway does not need to understand every possible telemetry message. It can forward the original JSON payload.
+The gateway can forward telemetry without understanding every possible application-specific message.
 
 ---
 
-# 6. Command transmission and processing
+# 6. LoRa packet format
 
-## 6.1 Command lifecycle
+The current gateway communicates with nodes using the RadioHead-compatible packet framing used by the node firmware.
+
+The packet begins with a four-byte header:
+
+```text
+FF FF 00 00
+```
+
+The JSON application payload follows the header.
+
+The gateway must distinguish between:
+
+- The RadioHead framing bytes.
+- The actual application payload.
+- The received packet length.
+
+The gateway validates the received length and removes the four-byte header before parsing the JSON payload.
+
+This prevents framing bytes from being interpreted as part of the JSON message.
+
+## 6.1 Binary packet handling
+
+LoRa packets are binary data and should not be treated as null-terminated strings unless a terminator is explicitly added within a correctly sized buffer.
+
+The receiver must:
+
+1. Obtain the actual received packet length.
+2. Verify that the packet is large enough to contain the header.
+3. Verify that the application payload fits in the receive buffer.
+4. Check the expected RadioHead header.
+5. Extract the application payload.
+6. Parse the JSON only after successful framing validation.
+
+The maximum application payload is 240 bytes.
+
+The transmit and receive implementations must use the correct RadioLib binary packet APIs and lengths.
+
+---
+
+# 7. Command transmission and processing
+
+## 7.1 Command lifecycle
 
 When a command arrives from MQTT, the gateway performs the following sequence:
 
@@ -395,43 +458,41 @@ When a command arrives from MQTT, the gateway performs the following sequence:
 9. Cancels retries if a matching acknowledgement arrives.
 10. Retransmits if the timeout expires without a matching acknowledgement.
 
-### 6.1.1 Single outstanding command
+## 7.2 Single outstanding command
 
 The current gateway implementation supports one outstanding command at a time.
 
 This is intentional because the LoRa radio is shared between transmitting and receiving.
 
-If a new MQTT command arrives while another command is awaiting acknowledgement, the gateway rejects the new command with a busy status.
+A new command received while another command is awaiting acknowledgement must not overwrite the active command.
 
-This prevents two commands from interfering with the active retry process.
+The gateway should report a busy or rejected status for commands that cannot be accepted.
 
-The current implementation does not maintain a persistent command queue.
+The current implementation uses an in-memory command state rather than a persistent command queue.
 
-A gateway restart also loses any command that was pending in RAM.
+A gateway restart can therefore lose an active command and its retry state.
 
-## 6.2 LoRa transmission
+## 7.3 LoRa transmission
 
-The gateway transmits the stored JSON packet using RadioLib.
+The gateway transmits the stored JSON application packet using RadioLib.
 
 A successful RadioLib transmission result indicates that the radio successfully transmitted the packet.
 
 It does not prove that the remote node received or executed the command.
 
-That is why the acknowledgement system is important.
+The application-level acknowledgement system provides that additional confirmation.
 
 ---
 
-# 7. Acknowledgement system
+# 8. Acknowledgement system
 
 The acknowledgement system provides confirmation that the destination node received and accepted a command.
 
-The ACK is transmitted directly over LoRa from the remote node to the gateway.
+The ACK is transmitted over LoRa from the remote node to the gateway.
 
 The gateway then publishes the ACK to MQTT.
 
-There is no separate MQTT acknowledgement required from the node.
-
-## 7.1 ACK format
+## 8.1 ACK format
 
 A typical acknowledgement is:
 
@@ -464,43 +525,43 @@ The fields are:
 | `path` | Recorded route |
 | `ackPos` | Position used by the mesh ACK routing logic |
 
-The ACK ID must match the ID of the original command.
+The ACK ID must match the original command ID.
 
 The gateway also checks that the ACK is intended for the bridge and that the sending node matches the command destination.
 
-This prevents an unrelated acknowledgement from cancelling the active command.
+This prevents unrelated acknowledgements from cancelling the active command.
 
-## 7.2 When does the node send an ACK?
+## 8.2 Acceptance acknowledgement
 
-The current implementation uses an acceptance acknowledgement.
+The current node acknowledgement represents acceptance of the command.
 
-The node sends its ACK immediately after accepting the command and starting the relay operation.
-
-For a pulse command, the sequence is:
+For a pulse command, the intended sequence is:
 
 1. Node receives the command.
 2. Node validates the command.
 3. Node checks whether the command ID has already been processed.
-4. Node activates the relay.
+4. Node starts the relay operation.
 5. Node transmits the ACK.
 
-This means:
+An `accepted` ACK confirms that the node accepted and started the operation.
 
-**An `accepted` ACK confirms that the node accepted and started the operation. It does not confirm that the relay pulse has finished or that an external load physically operated.**
+It does not confirm that the relay pulse has finished or that an external load physically operated.
 
-If confirmation of completed operations is needed in the future, a separate completion message can be added.
+A separate completion message could be introduced in a future version if confirmation of completed operations is required.
 
-## 7.3 Gateway ACK processing
+## 8.3 Gateway ACK processing
 
 When an ACK arrives over LoRa, the gateway:
 
-1. Parses the JSON.
-2. Checks the packet type.
-3. Extracts the node name and command ID.
-4. Checks the ACK destination.
-5. Compares the ACK against the pending command.
-6. Cancels retries if the ACK matches.
-7. Publishes the ACK to the appropriate MQTT topic.
+1. Validates the packet framing and length.
+2. Removes the RadioHead header.
+3. Parses the JSON.
+4. Checks the packet type.
+5. Extracts the node name and command ID.
+6. Checks the ACK destination.
+7. Compares the ACK against the pending command.
+8. Cancels retries if the ACK matches.
+9. Publishes the ACK to the appropriate MQTT topic.
 
 For example:
 
@@ -508,44 +569,30 @@ For example:
 lorabridge/ack/floor5
 ```
 
-A matching ACK cancels all remaining retransmissions.
+An ACK that does not match the current pending command must not cancel that command.
 
-An ACK that does not match the current pending command does not cancel that command. It can still be published for monitoring.
+Unmatched ACKs may still be useful for monitoring and diagnostics.
 
 ---
 
-# 8. Automatic retry mechanism
+# 9. Automatic retry mechanism
 
-LoRa communication can occasionally fail because of interference, signal conditions, or packet collisions.
+LoRa communication can occasionally fail because of interference, signal conditions or packet collisions.
 
 The gateway therefore retransmits commands when it does not receive a matching ACK.
 
-The current configuration is:
+The current gateway configuration is:
 
 ```cpp
 const uint8_t MAX_TX_ATTEMPTS = 3;
-const uint32_t ACK_TIMEOUT_MS = 2000;
+const uint32_t ACK_TIMEOUT_MS = 5000;
 ```
 
-The timeout is configurable using `ACK_TIMEOUT_MS`.
+The retry interval is based on the configured ACK timeout.
 
-The debug output uses the same constant so the displayed timeout always reflects the actual configuration.
+The current implementation allows up to three transmission attempts.
 
-For example:
-
-```cpp
-debug(
-    "[ACK] Waiting " +
-    String(ACK_TIMEOUT_MS / 1000.0, 1) +
-    " seconds for ACK"
-);
-```
-
-Changing `ACK_TIMEOUT_MS` changes the actual retry interval and the displayed value.
-
-## 8.1 Retry sequence
-
-With the current settings, the gateway attempts to transmit a command up to three times.
+## 9.1 Retry sequence
 
 ```text
              MQTT COMMAND
@@ -586,43 +633,45 @@ With the current settings, the gateway attempts to transmit a command up to thre
 
 The gateway stops retransmitting as soon as it receives a matching ACK.
 
-If no matching ACK is received after all three attempts, it publishes a timeout status.
+If no matching ACK is received after all attempts, the command is considered to have timed out and the gateway reports the failure through its status or monitoring mechanisms.
 
-## 8.2 Why retransmissions are safe
+## 9.2 Why retransmissions are safe
 
-Retransmissions mean that the same command packet can arrive at a node more than once.
+The same command packet can arrive at a node more than once.
 
 For example, the node might execute a relay command and transmit its ACK, but the ACK might be lost.
 
-The gateway would then retransmit the original command.
+The gateway then retransmits the original command.
 
 Without duplicate protection, the relay could operate twice.
 
 The node therefore maintains a cache of processed message IDs.
 
-When a duplicate command arrives, the node does not execute it again. Instead, it resends the previously saved ACK.
+When a duplicate command arrives, the node should not execute it again. Instead, it resends the previously saved ACK.
 
 This allows the gateway to recover from a lost acknowledgement without repeating the physical operation.
 
-## 8.3 Timing considerations
+## 9.3 Timing considerations
 
-The current ACK timeout is 2 seconds.
+The current ACK timeout is 5 seconds.
 
-The gateway uses a bounded LoRa receive operation with a receive timeout of approximately 1 second.
+The timeout should allow sufficient time for the node to receive the command, process it and return an acknowledgement.
 
-Because the receive operation can block the main loop, actual retry timing may be slightly longer than the configured timeout.
+Actual timing can also depend on radio reception, packet processing and any repeater forwarding delays.
 
-This is normal for the current implementation.
-
-If communication becomes unreliable, the ACK timeout can be increased to provide additional time for the response.
+The timeout should be reviewed if multi-hop communication is enabled.
 
 ---
 
-# 9. Duplicate command protection
+# 10. Duplicate command protection
 
 Duplicate protection is implemented on the remote nodes.
 
-The current settings are:
+The node firmware maintains a cache of recently processed message IDs and their corresponding acknowledgements.
+
+The cache prevents a retransmitted command from executing the same operation multiple times while its entry remains valid.
+
+The previously used cache configuration was:
 
 ```cpp
 #define MESSAGE_CACHE_SIZE 32
@@ -630,16 +679,9 @@ The current settings are:
 #define CACHE_CLEANUP_INTERVAL 5000UL
 ```
 
-The node remembers recently processed message IDs.
+These values describe the node-side cache configuration and should be checked against the currently deployed node firmware before being treated as definitive.
 
-The cache:
-
-- Holds up to 32 entries.
-- Expires entries after 15 seconds.
-- Performs cleanup periodically.
-- Stores the original ACK so it can be retransmitted.
-
-## 9.1 Example
+## 10.1 Example
 
 Suppose the gateway sends:
 
@@ -653,255 +695,180 @@ Suppose the gateway sends:
 }
 ```
 
-The node receives the command and activates the relay.
+The node receives the command, activates the relay and stores the command ID and generated ACK.
 
-It stores the command ID and generated ACK.
-
-If the same command arrives again:
-
-```json
-{
-  "to": "floor5",
-  "id": 123,
-  "cmd": "pulse",
-  "relay": 1,
-  "duration": 0.5
-}
-```
-
-The node recognises ID `123`.
+If the same command arrives again, the node recognises ID `123`.
 
 Instead of activating the relay again, it sends the saved ACK.
 
-This protects against duplicate execution caused by lost ACKs and gateway retries.
+## 10.2 Cache expiry
 
-## 9.2 Cache expiry
+The duplicate cache is temporary rather than permanent.
 
-The cache is temporary rather than permanent.
+After an entry expires, its ID may be processed again.
 
-After 15 seconds, an entry expires and its ID can be processed again.
+Message IDs should therefore be generated carefully and should not be reused within the cache lifetime.
 
-Therefore, the gateway should generate unique IDs and avoid reusing them within the cache expiry period.
-
-The cache also has a finite capacity, so its replacement policy must be considered when designing high-volume command traffic.
-
-Duplicate protection is not permanent across all possible restarts or cache evictions.
+Duplicate protection is not guaranteed permanently across node restarts, cache eviction or cache expiry.
 
 ---
 
-# 10. Relay operation
+# 11. Mailbox integration
 
-The current relay node uses a hardware timer to control pulse duration.
+The gateway supports mailbox-related messages received over LoRa.
 
-The relay is connected to:
+Mailbox messages are intended to be forwarded to the MQTT-based home automation system.
 
-```cpp
-#define RELAY_PIN D9
-```
+The gateway validates mailbox messages before publishing them.
 
-The relay logic is:
+The mailbox handling is separate from ordinary relay command processing.
 
-```cpp
-#define RELAY_ON_LEVEL HIGH
-#define RELAY_OFF_LEVEL LOW
-```
+## 11.1 Supported mailbox message types
 
-The maximum pulse duration is:
+The current mailbox-related message types include:
 
-```cpp
-#define MAX_PULSE_SECONDS 60.0f
-```
+- `mail`
+- `open_door`
+- `heartbeat`
 
-## 10.1 Pulse command
+These messages are application-level messages originating from remote nodes.
 
-A pulse command specifies the duration in seconds.
+The gateway must validate the message type and required fields before forwarding.
 
-Example:
+## 11.2 Mailbox message validation
 
-```json
-{
-  "to": "floor5",
-  "id": 123,
-  "cmd": "pulse",
-  "relay": 1,
-  "duration": 0.5
-}
-```
+The current mailbox validation requirements include:
 
-The node converts the duration into microseconds:
+- A valid source and destination.
+- A non-zero unsigned 32-bit message ID.
+- A valid message count.
+- A valid battery voltage field where required.
+- A valid hop count.
+- A route path containing between one and six entries.
+- A route path that starts with the mailbox node.
+- Valid node names in the route.
+- Route information that is consistent with the message addressing.
 
-```cpp
-uint32_t durationUs =
-    (uint32_t)(durationSeconds * 1000000.0f + 0.5f);
-```
+Malformed or inconsistent messages must not be forwarded as valid mailbox messages.
 
-This allows fractional-second durations.
+Numeric fields should be checked for their expected type and range rather than accepted through unsafe implicit conversion.
 
-Examples:
+## 11.3 MQTT delivery and acknowledgement
 
-| Duration | Approximate activation |
-|---|---|
-| 0.1 | 100 ms |
-| 0.25 | 250 ms |
-| 0.5 | 500 ms |
-| 1.0 | 1 second |
-| 5.0 | 5 seconds |
+Mailbox delivery follows an important ordering rule:
 
-## 10.2 Hardware timer
+1. Receive the LoRa message.
+2. Validate the packet framing and JSON.
+3. Validate the mailbox message fields.
+4. Check whether the message ID has already been processed.
+5. Publish the message to MQTT.
+6. Confirm that the MQTT publish operation succeeded.
+7. Cache the message ID.
+8. Send the LoRa acknowledgement.
 
-The relay pulse uses STM32 hardware timer TIM2.
+The gateway must not acknowledge a new mailbox message before successful MQTT publication.
 
-The timer switches the relay off when the configured duration expires.
+This ensures that a mailbox node can retry delivery if the gateway cannot forward the message to MQTT.
 
-This avoids relying on a long blocking delay in the main program loop.
+## 11.4 Duplicate mailbox messages
 
-The timer interrupt is responsible for:
+If a previously processed mailbox message arrives again, the gateway recognises the cached message ID.
 
-- Switching the relay off.
-- Clearing the active relay state.
-- Setting the timer-expired flag.
-- Pausing the timer.
+The gateway does not publish the same message again.
 
-The hardware timer implementation has been tested with several pulse durations.
+It sends the acknowledgement again so that the mailbox node can stop retransmitting.
 
-The relay timer configuration should remain unchanged unless there is a specific reason to modify it.
+The duplicate cache must only be updated after successful MQTT publication.
+
+If MQTT is disconnected or publishing fails:
+
+- The gateway must not acknowledge the message.
+- The message ID must not be marked as successfully delivered.
+- The node should be able to retry later.
+
+## 11.5 Door-related messages
+
+The gateway may receive an `open_door` message as part of the mailbox protocol.
+
+Receiving this message does not mean that the gateway should automatically operate a door or publish a hardcoded Domoticz action.
+
+The gateway acts as a communication bridge. Any actual door-control decision belongs to the configured home automation logic.
 
 ---
 
-# 11. LoRa reception and packet handling
+# 12. Gateway web monitor
 
-The gateway listens for LoRa packets from remote nodes.
+The ESP32 gateway includes a web monitor for observing gateway activity.
 
-The current receive call uses:
+The monitor provides a browser-based view of received messages and gateway events.
 
-```cpp
-int16_t result = radio.receive(
-    packet,
-    0,
-    LORA_RX_TIMEOUT_MS
-);
-```
+## 12.1 Web interface
 
-The zero length requests automatic packet-length handling, while the timeout sets the maximum receive wait in milliseconds.
-
-This avoids reading a fixed-length buffer and accidentally including trailing characters after a JSON packet.
-
-The receive timeout is bounded, meaning the call can block for up to the configured duration.
-
-It is not a fully asynchronous or nonblocking receive implementation.
-
-## 11.1 Packet types
-
-The gateway currently handles two main packet categories:
-
-**Acknowledgements**
-
-Packets with:
-
-```json
-{
-  "type": "ack"
-}
-```
-
-These are passed to the ACK processing function.
-
-**Node telemetry**
-
-Other valid node JSON messages are treated as telemetry and published to:
+The main web page is served at:
 
 ```text
-lorabridge/rx/<node>
+/
 ```
 
-This separation allows the gateway to handle command acknowledgements without publishing them as ordinary telemetry.
-
----
-
-# 12. Repeater and mesh functionality
-
-The node firmware includes repeater functionality intended to allow messages to travel through intermediate LoRa nodes.
-
-The relevant configuration is:
-
-```cpp
-#define ENABLE_REPEATER true
-#define REPEATER_WAIT_MS 2000UL
-#define MAX_HOPS 5
-```
-
-The intended design allows nodes to forward commands that are not addressed to them when they have not heard an acknowledgement from the destination.
-
-## 12.1 Intended repeater operation
-
-For example:
+The message API is available at:
 
 ```text
-        LoRaBridge
-             |
-             |
-          floor1
-          /    \
-         /      \
-      floor2   floor5
-                 |
-               Relay
+/api/messages
 ```
 
-Suppose the gateway wants to communicate with `floor5`, but `floor5` is outside direct radio range.
+The web interface refreshes its message data approximately every two seconds.
 
-The intended sequence is:
+## 12.2 Message history
 
-1. The gateway transmits a command addressed to `floor5`.
-2. `floor1` receives the command.
-3. `floor1` identifies that the command is not addressed to itself.
-4. It waits for the configured repeater period.
-5. If no acknowledgement is heard, it can forward the original command.
-6. `floor5` receives the forwarded command.
-7. `floor5` operates its relay and sends an ACK.
-8. Intermediate nodes can forward the ACK along the reverse route.
-9. The gateway receives the ACK and cancels retries.
+The gateway maintains an in-memory event history using a ring buffer.
 
-## 12.2 Hop limit
+The current history capacity is 20 entries.
 
-The current maximum hop count is:
+The event history is intended for recent diagnostics rather than permanent logging.
 
-```cpp
-#define MAX_HOPS 5
-```
+Older entries are replaced as new events arrive.
 
-This prevents messages from circulating indefinitely.
+## 12.3 Displayed information
 
-Each forwarding operation must respect the hop limit.
+The monitor can be used to inspect:
 
-## 12.3 Reverse ACK routing
+- Received LoRa messages.
+- MQTT-related events.
+- Command and ACK activity.
+- Node information.
+- RSSI and SNR values where available.
+- Gateway connection and operational status.
+- Event timestamps.
 
-The ACK contains route information:
+The monitor is useful for diagnosing radio communication, MQTT forwarding and command processing.
 
-```json
-{
-  "path": [
-    "bridge",
-    "floor1",
-    "floor5"
-  ],
-  "ackPos": 0
-}
-```
-
-This information is intended to help intermediate nodes forward the ACK towards the original sender.
-
-The mesh design also needs to account for duplicate messages, collisions, and forwarding delays.
-
-**Important:** The repeater and reverse ACK functionality has not yet been verified end-to-end with multiple physical nodes. The current single-node tests establish direct gateway-to-node communication, but do not prove that multi-hop forwarding works in a real installation.
+The event history is stored in RAM and is not persistent across gateway restarts.
 
 ---
 
-# 13. MQTT and Home Assistant integration
+# 13. Gateway time and timestamps
+
+The gateway uses NTP to obtain the current time.
+
+The configured local time zone is:
+
+```text
+Europe/Amsterdam
+```
+
+The NTP time is used for displaying event timestamps in the web monitor.
+
+If valid network time is not available, the gateway should use an uptime-based fallback for event ordering and diagnostics.
+
+The fallback must not be presented as an accurate calendar timestamp.
+
+---
+
+# 14. MQTT and Home Assistant integration
 
 Home Assistant can publish commands and listen for responses using MQTT.
 
-## 13.1 Example command
+## 14.1 Example command
 
 Publish the following JSON to:
 
@@ -919,7 +886,7 @@ lorabridge/tx
 }
 ```
 
-## 13.2 Example ACK subscription
+## 14.2 Example ACK subscription
 
 Subscribe to:
 
@@ -939,9 +906,9 @@ A successful command should produce an ACK similar to:
 }
 ```
 
-The actual ACK may also include route information such as `origin`, `path`, and `ackPos`.
+The actual ACK may also include route information such as `origin`, `path` and `ackPos`.
 
-## 13.3 Example telemetry subscription
+## 14.3 Example telemetry subscription
 
 Subscribe to:
 
@@ -958,52 +925,72 @@ lorabridge/rx/floor1
 lorabridge/rx/floor5
 ```
 
-## 13.4 MQTT publishing recommendations
+## 14.4 MQTT publishing considerations
 
 For commands:
 
-- QoS 1 is recommended between Home Assistant and the gateway.
-- Retain should be disabled.
+- QoS 1 is recommended between Home Assistant and the gateway where supported.
+- Retain should be disabled for transient commands.
 
 For telemetry and ACKs:
 
-- The current gateway publishes with QoS 0 by default.
+- The current PubSubClient implementation publishes using QoS 0.
 - Retain should generally be disabled for transient messages.
 
-MQTT QoS does not replace the application-level LoRa ACK mechanism. The LoRa ACK is what confirms that the destination node accepted the command.
+MQTT QoS does not replace the application-level LoRa ACK mechanism.
+
+The LoRa ACK is what confirms that the destination node accepted the command.
 
 ---
 
-# 14. PlatformIO configuration
+# 15. PlatformIO configuration
 
-## 14.1 ESP8266 gateway
+## 15.1 ESP32 gateway
 
-The gateway uses PlatformIO with the ESP8266 Arduino framework.
+The gateway uses PlatformIO with the ESP32 Arduino framework.
 
-Example dependencies:
+The target hardware is the TTGO T-Beam.
+
+The expected PlatformIO environment is based on:
+
+```ini
+[env:ttgo-t-beam]
+platform = espressif32
+board = ttgo-t-beam
+framework = arduino
+```
+
+The exact board identifier should be verified against the installed PlatformIO platform and board definitions.
+
+The gateway uses the following main dependencies:
 
 ```ini
 lib_deps =
-    jgromes/RadioLib
+    jgromes/RadioLib@^8.0.0
     bblanchon/ArduinoJson
     knolleary/PubSubClient
     tzapu/WiFiManager
 ```
 
-The board environment is:
+The gateway source layout is expected to include:
 
-```ini
-[env:esp12e]
-platform = espressif8266
-board = esp12e
-framework = arduino
+```text
+LoRaBridge/
+├── include/
+│   └── secrets.h
+├── src/
+│   └── main.cpp
+├── platformio.ini
+└── README.md
 ```
 
-## 14.2 LoRa-E5 Mini node
+Sensitive Wi-Fi and MQTT credentials should be stored in `secrets.h` and excluded from version control.
 
-The node uses the STM32 Arduino framework.
+## 15.2 LoRa-E5 Mini node
 
-Example configuration:
+The remote node uses the STM32 Arduino framework.
+
+An example PlatformIO configuration is:
 
 ```ini
 [env:lora_e5_mini]
@@ -1022,105 +1009,125 @@ lib_deps =
 
 The node firmware uses the STM32WL radio interface provided by RadioLib.
 
+The node configuration is maintained separately from the gateway configuration.
+
 ---
 
-# 15. Current implementation status
+# 16. Current implementation status
 
-The following table distinguishes functionality that has been tested from functionality that still needs additional hardware testing.
+The following table describes the current gateway implementation and identifies functionality that still needs verification.
 
 | Feature | Status |
 |---|---|
-| ESP8266 Wi-Fi connection | Tested |
-| MQTT connection | Tested |
-| MQTT command reception | Tested |
-| LoRa transmission from gateway | Tested |
-| LoRa reception at node | Tested |
-| Relay activation | Tested |
-| Fractional-second pulse timing | Tested |
-| Node ACK transmission | Tested |
-| Gateway ACK reception | Tested |
-| ACK matching by ID and destination | Tested |
-| Retry mechanism | Implemented and tested |
-| Duplicate command protection | Tested |
-| Duplicate ACK response | Tested |
-| Message cache expiry | Tested |
-| MQTT telemetry forwarding | Tested |
-| OTA support | Implemented |
-| Repeater forwarding | Implemented in node firmware; multi-node test pending |
-| Multi-hop ACK routing | Implemented in node design; physical test pending |
-| Multi-node collision behaviour | Not yet fully tested |
+| ESP32 TTGO T-Beam target | Current gateway hardware |
+| SX1276 radio | Implemented |
+| VSPI radio configuration | Implemented |
+| Wi-FiManager provisioning | Implemented |
+| MQTT connection | Implemented |
+| MQTT command subscription | Implemented |
+| LoRa command transmission | Implemented |
+| RadioHead-compatible packet framing | Implemented |
+| Binary receive and header validation | Implemented |
+| ACK matching | Implemented |
+| Command retry mechanism | Implemented |
+| Single outstanding command | Implemented |
+| Node telemetry forwarding | Implemented |
+| Gateway status and IP topics | Implemented |
+| ArduinoOTA | Implemented |
+| Web monitor | Implemented |
+| Message history ring buffer | Implemented |
+| RSSI/SNR monitoring | Implemented where available |
+| NTP time handling | Implemented |
+| Mailbox message validation | Implemented |
+| Mailbox MQTT forwarding | Implemented |
+| Mailbox duplicate handling | Implemented |
+| Mailbox ACK after successful MQTT publish | Implemented |
+| Door operation directly from gateway | Not intended |
+| Multi-hop repeater forwarding | Requires end-to-end verification |
+| Multi-hop ACK routing | Requires end-to-end verification |
+| Multi-node collision behaviour | Requires additional testing |
 
-The current setup has one LoRa-E5 Mini node available for testing.
+Implementation status does not automatically mean that every feature has been validated under all operating conditions.
 
-This is sufficient to verify direct gateway-to-node communication and the command/ACK retry mechanism.
-
-It is not sufficient to validate actual repeater forwarding or multi-hop ACK routing.
+In particular, multi-node routing and mailbox delivery should be tested with the actual remote node firmware and hardware.
 
 ---
 
-# 16. Known limitations
+# 17. Known limitations
 
-The current implementation has several limitations that should be understood before deploying it as a larger network.
-
-### 16.1 One outstanding command
+## 17.1 One outstanding command
 
 The gateway processes one command at a time.
 
-Commands arriving while another command is pending are rejected as busy.
+Commands arriving while another command is pending cannot replace the active command.
 
 A future version could introduce a command queue.
 
-### 16.2 RAM-only pending command
+## 17.2 RAM-only pending command
 
-The gateway stores the active command in RAM.
+The gateway stores the active command and retry state in RAM.
 
-If the ESP8266 restarts while a command is pending, the command and retry state are lost.
+If the ESP32 restarts while a command is pending, the command and retry state are lost.
 
-### 16.3 Bounded blocking LoRa reception
+## 17.3 Bounded radio operations
 
-The LoRa receive operation can block for up to the configured timeout.
+Radio operations may occupy the main loop while waiting for reception or transmission to complete.
 
-This may delay MQTT processing and OTA handling slightly.
+This can delay MQTT processing, web-monitor updates and OTA servicing.
 
-### 16.4 ACK means accepted, not completed
+The configured timeouts should be kept as short as practical while allowing reliable communication.
 
-The node ACK indicates that the command was accepted and the relay operation started.
+## 17.4 MQTT delivery dependency
 
-It does not confirm that the relay completed its pulse or that the connected electrical equipment operated correctly.
+Mailbox delivery depends on successful MQTT publication.
 
-### 16.5 Temporary duplicate protection
+If the MQTT broker is unavailable, the gateway must not acknowledge a new mailbox message as successfully delivered.
 
-The node's duplicate cache expires after 15 seconds.
+The mailbox node should retry delivery.
 
-Message IDs should be generated carefully to avoid accidental reuse.
+## 17.5 Acceptance ACK versus completion
 
-### 16.6 Mesh functionality needs physical validation
+A command ACK confirms acceptance, not necessarily completion of the requested physical operation.
 
-Repeater forwarding and reverse ACK routing still need testing with multiple nodes.
+If confirmation of completed relay operations is required, the node protocol needs a separate completion message.
 
-Radio collisions, forwarding delays, routing loops, and lost ACKs should be evaluated before relying on mesh communication in a larger installation.
+## 17.6 Temporary duplicate protection
 
-### 16.7 LoRa radio regulations
+Duplicate caches are temporary and have finite capacity.
 
-The 868 MHz band is subject to regional regulations, including restrictions that can apply to transmit power, duty cycle, and channel use.
+An entry can expire or be evicted.
+
+Message IDs must be generated carefully to avoid accidental reuse.
+
+## 17.7 Mesh functionality needs physical validation
+
+Repeater forwarding and reverse ACK routing still need testing with multiple physical nodes.
+
+Radio collisions, forwarding delays, routing loops, duplicate messages and lost acknowledgements should be evaluated before relying on mesh communication in a larger installation.
+
+## 17.8 Radio regulations
+
+The 868 MHz band is subject to regional regulations, including restrictions on transmit power, duty cycle and channel use.
 
 The deployment must comply with the applicable rules.
 
 ---
 
-# 17. Recommended testing procedure
+# 18. Recommended testing procedure
 
-When testing a new gateway or node, use the following order.
+When testing a new gateway or remote node, use the following order.
 
 ## Step 1 – Gateway startup
 
-Confirm that the ESP8266:
+Confirm that the ESP32:
 
+- Starts successfully.
+- Initialises the SX1276 radio.
 - Connects to Wi-Fi.
-- Starts the LoRa radio successfully.
 - Connects to MQTT.
 - Subscribes to `lorabridge/tx`.
 - Starts ArduinoOTA.
+- Serves the web monitor.
 
 ## Step 2 – Node startup
 
@@ -1129,7 +1136,7 @@ Confirm that the node:
 - Starts successfully.
 - Initialises its LoRa radio.
 - Configures the relay output.
-- Starts the TIM2 hardware timer.
+- Starts its hardware timer.
 - Enters its receive loop.
 
 ## Step 3 – Direct command test
@@ -1152,7 +1159,9 @@ Confirm that the relay activates for approximately half a second.
 
 Confirm that the node sends an ACK and that the gateway:
 
-- Receives it.
+- Receives the packet.
+- Validates the RadioHead header.
+- Extracts the JSON payload.
 - Matches the command ID.
 - Matches the destination.
 - Cancels the remaining retry attempts.
@@ -1168,61 +1177,104 @@ Be careful not to cause repeated physical relay activation when testing this sce
 
 ## Step 6 – Duplicate command test
 
-Send the same command ID again within the cache expiry period.
+Send the same command ID again within the node cache expiry period.
 
 Confirm that the node does not operate the relay again and instead resends the saved ACK.
 
-## Step 7 – Cache expiry test
+## Step 7 – Mailbox forwarding test
 
-After the configured 15-second cache expiry, test the behaviour of the same ID again.
+Send a valid mailbox message.
 
-Only do this in a controlled environment because the command may execute again after the cache entry expires.
+Confirm that the gateway:
 
-## Step 8 – Multi-node test
+- Validates the message.
+- Publishes it to MQTT.
+- Caches the message ID only after successful publication.
+- Sends an ACK only after successful publication.
 
-When a second LoRa-E5 Mini becomes available:
+## Step 8 – Mailbox duplicate test
 
-- Test direct communication with both nodes.
+Send the same mailbox message again.
+
+Confirm that the gateway does not publish it a second time and re-sends the ACK.
+
+## Step 9 – MQTT failure test
+
+Temporarily disconnect the MQTT broker.
+
+Send a new mailbox message.
+
+Confirm that the gateway does not acknowledge the message or mark it as successfully delivered.
+
+Restore MQTT and verify that the node can retry delivery.
+
+## Step 10 – Web monitor test
+
+Open the gateway web interface.
+
+Confirm that:
+
+- The main page loads.
+- The message API returns recent events.
+- The event history updates.
+- RSSI and SNR values are displayed when available.
+- The timestamps use NTP time or an uptime fallback.
+
+## Step 11 – OTA test
+
+Upload a firmware update over Wi-Fi.
+
+Confirm that the gateway restarts and reconnects to Wi-Fi and MQTT.
+
+## Step 12 – Multi-node test
+
+When additional LoRa-E5 Mini nodes are available:
+
+- Test direct communication with each node.
 - Test forwarding through an intermediate node.
 - Test reverse ACK forwarding.
-- Test duplicate handling through the repeater.
+- Test duplicate handling through a repeater.
 - Test hop-limit enforcement.
 - Test simultaneous or closely spaced transmissions.
 - Check signal strength and packet reliability at each location.
 
 ---
 
-# 18. Future development
+# 19. Future development
 
-The current implementation provides a working foundation for a small LoRa-based relay network.
+The current implementation provides a foundation for a small LoRa-based home automation network.
 
 Potential improvements include:
 
 1. **Command queue:** Allow multiple MQTT commands to wait instead of rejecting commands while one is pending.
 2. **Persistent command state:** Preserve pending commands across gateway restarts if required.
-3. **Completed-operation reporting:** Allow nodes to send a separate message when a relay pulse finishes.
+3. **Completed-operation reporting:** Allow nodes to send a separate message when a relay operation finishes.
 4. **Node discovery:** Allow nodes to announce themselves and report their status.
 5. **Signal monitoring:** Collect RSSI and SNR information to assess link quality.
-6. **Improved mesh routing:** Add route discovery, route maintenance, and more robust forwarding behaviour.
+6. **Improved mesh routing:** Add route discovery, route maintenance and more robust forwarding.
 7. **Collision avoidance:** Introduce randomised forwarding delays and suitable scheduling.
 8. **Security:** Add message authentication to prevent unauthorised devices from issuing commands.
 9. **Node health reporting:** Add periodic heartbeat messages and battery or supply monitoring where supported.
-10. **Gateway diagnostics:** Publish radio, Wi-Fi, MQTT, and command statistics through MQTT.
+10. **Gateway diagnostics:** Publish radio, Wi-Fi, MQTT and command statistics through MQTT.
+11. **Persistent mailbox delivery:** Add durable message storage if mailbox messages must survive gateway restarts.
+12. **Improved web monitoring:** Add node status, command history and delivery statistics.
 
 ---
 
-# 19. Conclusion
+# 20. Conclusion
 
-LoRaBridge provides a connection between an MQTT-based home automation system and remote LoRa relay nodes.
+LoRaBridge connects an MQTT-based home automation system to remote LoRa relay nodes.
 
-The ESP8266 gateway handles the Wi-Fi and MQTT connection, while the LoRa radio provides communication with remote devices.
+The ESP32 TTGO T-Beam gateway handles Wi-Fi, MQTT, LoRa communication, OTA updates and web monitoring.
 
-The remote STM32WL nodes receive commands, control their relays, and return acknowledgements.
+The remote STM32WL nodes receive commands, control their relays and return acknowledgements or telemetry.
 
-The application-level ACK and retry mechanism provides a way to detect missing responses and retransmit commands. Duplicate protection at the node prevents normal gateway retries from causing the same command to execute repeatedly within the cache lifetime.
+The application-level ACK and retry mechanism provides a way to detect missing responses and retransmit commands. Duplicate protection at the node prevents normal gateway retries from causing the same command to execute repeatedly while the cache entry remains valid.
 
-The current single-node implementation has been tested for direct command transmission, relay activation, acknowledgement handling, retry behaviour, and duplicate protection.
+The mailbox integration adds reliable forwarding of mailbox messages to MQTT. A mailbox message is acknowledged only after successful MQTT publication, allowing the remote node to retry delivery when the broker is unavailable.
 
-The next major development step is validating the repeater and multi-hop ACK functionality with additional physical nodes.
+The gateway also provides a web monitor with recent event history and radio diagnostics.
 
-**The goal of LoRaBridge is to provide a modular, expandable, and reliable LoRa communication layer for remote home automation and relay control.**
+The next major development step is validating repeater forwarding and multi-hop ACK routing with additional physical nodes.
+
+**The goal of LoRaBridge is to provide a modular, expandable and reliable LoRa communication layer for remote home automation, relay control and mailbox integration.**

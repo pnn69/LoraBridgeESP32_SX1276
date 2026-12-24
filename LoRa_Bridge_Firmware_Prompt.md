@@ -1,69 +1,134 @@
-# Project: LoRaBridge V2 – ESP8266 LoRa, MQTT, Wi-Fi and OTA Bridge with Mailbox Integration
+# Project: LoRaBridge V2 – ESP32 TTGO T-Beam + SX1276, MQTT, Wi-Fi, OTA, Web Monitor and Mailbox Integration
 
 ## 1. Project objective
 
-Develop a complete, reliable PlatformIO firmware project for an ESP8266-based LoRa-to-MQTT bridge.
+Develop and maintain a complete, reliable PlatformIO firmware project for an **ESP32 TTGO T-Beam with an SX1276 LoRa radio**.
 
-The bridge connects three systems:
+The supplied source code is the starting point and must be treated as the primary reference for the existing implementation.
+
+The bridge connects:
 
 1. **Home Assistant / MQTT:** Receives mailbox notifications and sends commands.
-2. **Battery-powered mailbox:** An ATmega328P at 8 MHz with an RFM96/RFM95 radio.
-3. **Existing LoRa mesh nodes:** Including the Floor5 LoRa-E5 node, which must retain its existing functionality.
+2. **Battery-powered mailbox:** An ATmega328P running at 8 MHz with an RFM96/RFM95 radio.
+3. **Existing LoRa mesh nodes:** Including the Floor5 LoRa-E5 node.
+4. **Web Monitor:** Provides a browser-based overview of LoRa traffic, routes, RSSI, SNR, MQTT status and bridge health.
 
-The bridge must support:
+The firmware must support:
 
-- Wi-Fi connectivity.
+- ESP32 Wi-Fi connectivity.
 - WiFiManager configuration.
 - MQTT communication.
 - ArduinoOTA firmware updates.
-- LoRa transmission and reception.
+- SX1276 LoRa transmission and reception.
 - Existing MQTT-to-LoRa command queue and ACK handling.
 - Mailbox notifications.
 - Mailbox ACK generation.
 - Mailbox duplicate detection.
 - Mailbox heartbeat reception.
 - Existing mesh telemetry and heartbeat forwarding.
+- Web-based event monitoring.
+- Circular event history containing the last 20 radio events.
+- NTP synchronization and Amsterdam local time.
+- Wi-Fi, MQTT, radio and system status reporting.
 
-**Priority:** Preserve the existing working LoRaBridge V2 firmware. Make only the smallest changes necessary to integrate the mailbox.
+**Main priority:** Preserve existing working functionality and make the smallest necessary changes to achieve a correct and reliable implementation.
 
-Do not redesign the existing architecture unnecessarily.
+Do not redesign the architecture unnecessarily.
+
+Do not remove existing functions simply to simplify the implementation.
 
 Do not modify the existing Floor5 LoRa-E5 firmware unless explicitly authorized.
 
 ---
 
-## 2. Hardware and development environment
+## 2. Source code and change-control requirements
+
+The supplied ESP32 source code is the starting point.
+
+Before changing anything:
+
+1. Read the entire source.
+2. Identify all existing globals, functions, callbacks and data structures.
+3. Understand the current main-loop execution order.
+4. Identify the existing MQTT command queue and ACK handling.
+5. Identify the existing LoRa receive and transmit implementation.
+6. Understand the web monitor and event-history implementation.
+7. Identify mailbox framing and mailbox-specific behavior.
+8. Check the source against the requirements in this document.
+
+Do not assume the supplied source is entirely correct.
+
+Identify and correct genuine implementation problems, API incompatibilities, unsafe buffer handling and protocol errors.
+
+Preserve all working functionality.
+
+Avoid replacing complete functions when a smaller correction is sufficient.
+
+When a function must be rewritten, preserve its existing purpose and all unrelated behavior.
+
+Do not silently remove features.
+
+Do not introduce a new architecture without explaining why it is necessary.
+
+---
+
+## 3. Hardware and development environment
 
 ### Bridge hardware
 
-- Microcontroller: ESP8266.
-- LoRa radio: SX1276-compatible RFM95/RFM96.
-- Radio library: RadioLib 8.0.0.
-- Framework: Arduino.
-- Development environment: PlatformIO.
+| Component | Configuration |
+|---|---|
+| MCU | ESP32 |
+| Board | TTGO T-Beam |
+| LoRa radio | SX1276 |
+| Radio library | RadioLib 8.0.0 |
+| Framework | Arduino |
+| Development environment | PlatformIO |
+| Serial speed | 115200 baud |
+
+GPS and PMU functionality are deliberately disabled.
+
+Do not initialize or depend on GPS or PMU functionality.
 
 ### Exact LoRa pin configuration
 
-Use this existing configuration:
+Use these confirmed GPIO assignments:
 
 ```cpp
-SX1276 radio = new Module(15, 5, 4, RADIOLIB_NC);
+#define PIN_LORA_SCK  5
+#define PIN_LORA_MISO 19
+#define PIN_LORA_MOSI 27
+#define PIN_LORA_CS   18
+#define PIN_LORA_RST  23
+#define PIN_LORA_DIO0 26
 ```
 
-Pin assignments:
+DIO1 is not connected.
 
-| Function | ESP8266 GPIO |
-|---|---:|
-| LoRa CS | 15 |
-| LoRa DIO0 | 5 |
-| LoRa RESET | 4 |
-| LoRa DIO1 | Not connected |
+Use the existing SPI object:
 
-Do not change these connections.
+```cpp
+SPIClass loraSPI(VSPI);
+```
+
+Initialize the SPI bus using the confirmed pins:
+
+```cpp
+loraSPI.begin(
+    PIN_LORA_SCK,
+    PIN_LORA_MISO,
+    PIN_LORA_MOSI,
+    PIN_LORA_CS
+);
+```
+
+Initialize the SX1276 using the correct RadioLib 8.0.0 API.
+
+Do not assume that a custom configuration structure such as `ConfigLoRa_t` is part of RadioLib. Verify the actual library API before using it.
 
 ### LoRa radio configuration
 
-Use the following settings:
+Use the following final project settings:
 
 | Parameter | Value |
 |---|---|
@@ -74,80 +139,78 @@ Use the following settings:
 | Sync word | 0x12 |
 | TX power | 14 dBm |
 | Preamble length | 8 |
-| Maximum application packet | 240 bytes |
+| Maximum application payload | 240 bytes |
 
-Use the existing working RadioLib configuration and the correct RadioLib 8.0.0 API.
+Use the correct RadioLib 8.0.0 SX1276 initialization and transmission APIs.
 
 The bridge must not use LoRaWAN.
 
 The bridge must not act as a mesh repeater.
 
-Do not change the bridge's 14 dBm transmit power.
+Do not change the radio pins.
+
+Do not change the frequency or modulation settings without explicit justification.
+
+**Important source discrepancy:** The supplied source currently sets `config.power = 20`. This conflicts with the final project requirement of 14 dBm. Correct this discrepancy and ensure that the actual radio configuration and Serial diagnostics both report the intended 14 dBm setting.
 
 ---
 
-## 3. Mailbox hardware and compatibility
+## 4. PlatformIO and library requirements
 
-The mailbox consists of:
+Generate a complete `platformio.ini`.
 
-- ATmega328P running at 8 MHz.
-- Arduino Nano-compatible hardware.
-- RFM96/RFM95 LoRa radio.
-- RadioHead RH_RF95 for mailbox communication.
-- Battery-powered operation.
-- Physical button wake-up.
-- Mail detection.
-- Remote door-opening request generation.
+Use:
 
-The mailbox is normally completely powered down or in its lowest-power hardware state. It wakes following a physical activation, performs its work, communicates with the bridge, and returns to its low-power state.
+```ini
+[env:ttgo-t-beam]
+platform = espressif32
+board = ttgo-t-beam
+framework = arduino
+monitor_speed = 115200
 
-The bridge remains powered and listening for mailbox transmissions.
-
-### Important protocol compatibility
-
-The mailbox uses the RadioHead RH_RF95 library, which automatically adds a four-byte RadioHead header.
-
-The bridge uses RadioLib, so it must explicitly receive and interpret the binary packet.
-
-The mailbox's current RadioHead header is:
-
-```text
-FF FF 00 00
+lib_deps =
+    jgromes/RadioLib@8.0.0
+    bblanchon/ArduinoJson@7.4.3
+    knolleary/PubSubClient
+    tzapu/WiFiManager
 ```
 
-The bridge must:
+Verify that the selected PlatformIO board identifier is supported by the installed Espressif32 platform.
 
-1. Receive the packet into a binary buffer.
-2. Determine its actual received length.
-3. Validate the four-byte RadioHead header.
-4. Remove the header.
-5. Extract the JSON payload.
-6. Parse the JSON only after removing the header.
+If it is not supported, select the correct documented TTGO T-Beam board identifier and explain the choice.
 
-Do not receive RadioHead packets into a null-terminated String buffer. Zero bytes in the RadioHead header can truncate the packet.
+Use APIs compatible with the specified library versions.
 
-**Important:** Do not silently change the established mailbox framing. If the RadioHead address or header behavior requires adjustment, explain the compatibility issue before changing it.
+Do not invent library methods.
+
+Do not mix ESP8266 and ESP32 APIs.
+
+Use ESP32-compatible networking, Wi-Fi, OTA, SPI and web-server libraries.
 
 ---
 
-## 4. Wi-Fi and WiFiManager
+## 5. Wi-Fi and WiFiManager
 
 Preserve the existing Wi-Fi configuration.
 
 Use WiFiManager with:
 
-- Configuration AP name: `LoRaBridge-Setup`
-- ESP8266 hostname: `LoraMqttBridgeA`
-- Station mode.
-- Automatic connection using saved credentials.
-- Automatic reconnect.
-- Initial connection through `wifiManager.autoConnect()`.
+```cpp
+const char* WIFI_AP_NAME = "LoRaBridge-Setup";
+const char* OTAhost = "LoraMqttBridgeA";
+```
 
-If initial Wi-Fi connection fails, restart the ESP8266.
+Requirements:
 
-Retry Wi-Fi connectivity every 10,000 ms.
-
-Do not repeatedly block the main loop while waiting for Wi-Fi.
+- ESP32 station mode.
+- Set the hostname to `LoraMqttBridgeA`.
+- Automatically connect using saved credentials.
+- Start the configuration access point when required.
+- Use `wifiManager.autoConnect()`.
+- Enable automatic reconnect.
+- Restart the ESP32 if initial Wi-Fi configuration fails.
+- Retry Wi-Fi connectivity every 10,000 ms.
+- Avoid repeatedly blocking the main loop while waiting for reconnection.
 
 Log:
 
@@ -156,34 +219,43 @@ Log:
 - Reconnection attempts.
 - Connection failures.
 
+Preserve the current `maintainWiFi()` functionality where possible.
+
 ---
 
-## 5. ArduinoOTA
+## 6. ArduinoOTA
 
-Preserve existing ArduinoOTA functionality.
+Preserve ArduinoOTA functionality.
 
-Use hostname:
+Use:
 
 ```cpp
 LoraMqttBridgeA
 ```
 
+as the OTA hostname.
+
 During OTA:
 
 1. Set `otaInProgress = true`.
-2. Disconnect MQTT.
-3. Put the LoRa radio into sleep mode.
-4. Display OTA progress through Serial.
-5. Restart the ESP8266 if OTA fails.
-6. Service OTA regularly in the main loop.
+2. Publish retained MQTT offline status if possible.
+3. Disconnect MQTT.
+4. Put the LoRa radio into sleep mode.
+5. Display OTA progress through Serial.
+6. Restart the ESP32 if OTA fails.
+7. Service OTA regularly in the main loop.
 
 Do not process normal LoRa or MQTT commands while an OTA operation is active.
 
+Ensure OTA handling remains available if LoRa initialization fails.
+
+Do not allow normal radio processing to continue during an OTA operation.
+
 ---
 
-## 6. MQTT configuration
+## 7. MQTT configuration
 
-Use the existing broker:
+Use the existing MQTT broker:
 
 | Setting | Value |
 |---|---|
@@ -194,7 +266,7 @@ Use the existing broker:
 | Buffer size | 512 bytes |
 | Reconnect interval | 5000 ms |
 
-Keep MQTT credentials as placeholders:
+Keep MQTT credentials in `secrets.h` as placeholders:
 
 ```cpp
 const char* MQTT_USER = "YOUR_MQTT_USERNAME";
@@ -203,25 +275,7 @@ const char* MQTT_PASSWORD = "YOUR_MQTT_PASSWORD";
 
 Never reproduce real credentials from uploaded source files.
 
-### MQTT Last Will and status
-
-Use:
-
-```text
-lorabridge/status
-```
-
-On successful connection, publish retained:
-
-```text
-online
-```
-
-Configure the MQTT Last Will as retained:
-
-```text
-offline
-```
+Do not expose credentials in Serial output, the web monitor, MQTT messages or generated documentation.
 
 ### MQTT topics
 
@@ -231,16 +285,48 @@ offline
 | Node telemetry | `lorabridge/rx/<node>` |
 | Node ACK and command status | `lorabridge/ack/<node>` |
 | Bridge status | `lorabridge/status` |
+| Bridge IP address | `lorabridge/ip` |
 
 Preserve these topics exactly.
 
+### MQTT status and Last Will
+
+Configure the Last Will:
+
+```text
+Topic: lorabridge/status
+Payload: offline
+Retained: true
+QoS: 0
+```
+
+On successful connection, publish retained:
+
+```text
+online
+```
+
+Publish the current bridge IP address to:
+
+```text
+lorabridge/ip
+```
+
+Subscribe to:
+
+```text
+lorabridge/tx
+```
+
+Preserve the current MQTT reconnect behavior.
+
 ---
 
-## 7. Existing MQTT-to-LoRa command queue
+## 8. Existing MQTT-to-LoRa command queue
 
 The existing command queue must remain functionally unchanged.
 
-MQTT commands look like:
+Example MQTT command:
 
 ```json
 {
@@ -256,17 +342,19 @@ MQTT commands look like:
 
 Validate:
 
-- JSON packet length.
+- Incoming JSON length.
 - Destination node.
 - Command ID as `uint32_t`.
 - Node names between 1 and 32 characters.
 - Allowed node-name characters: letters, digits, underscore and hyphen.
 
+Use the existing `validNodeName()` function.
+
 ### Queue behavior
 
 Only one command may be pending.
 
-Maintain the existing state variables:
+Preserve the existing state:
 
 ```cpp
 bool commandPending;
@@ -307,18 +395,19 @@ If the queue is occupied, publish:
 
 - Send the original JSON unchanged.
 - Do not add route fields.
-- Use `radio.transmit(activePacket)`.
+- Use the correct RadioLib 8.0.0 transmission API.
 - Maximum three attempts.
 - Wait 5,000 ms for an ACK after each attempt.
 - Use the same message ID and packet for every retry.
-- Use `millis()` scheduling, not blocking `delay()`.
+- Use `millis()` scheduling.
+- Avoid blocking delays.
 - After the third unsuccessful attempt, publish `timeout` and clear the queue.
 
 Do not modify this existing behavior as part of mailbox integration.
 
 ---
 
-## 8. Existing LoRa ACK processing
+## 9. Existing LoRa ACK processing
 
 Preserve the existing Floor5 command ACK behavior.
 
@@ -348,8 +437,6 @@ On a matching ACK:
 2. Clear the pending command.
 3. Publish a clean MQTT ACK.
 
-Do not publish the original LoRa ACK JSON directly to MQTT.
-
 Build a new JSON document containing only:
 
 ```json
@@ -376,15 +463,15 @@ Do not include:
 
 Valid unmatched ACKs may still be published for monitoring.
 
-Preserve existing `queued`, `busy`, and `timeout` messages.
+Preserve existing `queued`, `busy` and `timeout` messages.
 
-Do not break the existing Floor5 ACK processing.
+Do not break existing Floor5 ACK processing.
 
 ---
 
-## 9. Receiving existing LoRa packets
+## 10. LoRa receive and forwarding behavior
 
-Preserve the existing packet handling.
+Preserve existing packet handling.
 
 ### Heartbeats
 
@@ -418,10 +505,10 @@ lorabridge/rx/<from>
 
 ### Forwarded mesh commands
 
-For any JSON containing a string `cmd` that is not an addressed mailbox event:
+For JSON containing a string `cmd` that is not an addressed mailbox event:
 
 1. Validate the destination.
-2. Log the route to Serial.
+2. Log the destination and route information where available.
 3. Ignore the command.
 4. Do not publish it to MQTT.
 5. Do not forward it.
@@ -436,21 +523,82 @@ Mailbox events must not be discarded as ordinary forwarded mesh commands.
 
 ---
 
-## 10. Mailbox event protocol
+## 11. Mailbox hardware and compatibility
 
-The mailbox sends events to the bridge for Home Assistant.
+The mailbox consists of:
 
-The bridge must support:
+- ATmega328P running at 8 MHz.
+- Arduino Nano-compatible hardware.
+- RFM96/RFM95 LoRa radio.
+- RadioHead RH_RF95.
+- Battery-powered operation.
+- Physical button wake-up.
+- Mail detection.
+- Remote door-opening request generation.
+
+The mailbox is normally powered down or in its lowest-power hardware state.
+
+It wakes following physical activation, performs its work, communicates with the bridge, and returns to low-power operation.
+
+The bridge remains powered and listening for mailbox transmissions.
+
+### RadioHead framing
+
+The mailbox uses RadioHead RH_RF95, which automatically adds a four-byte RadioHead header.
+
+The bridge uses RadioLib and must explicitly handle the binary packet.
+
+The established mailbox header is:
+
+```text
+FF FF 00 00
+```
+
+The bridge must:
+
+1. Receive the packet into a binary buffer.
+2. Determine its actual received length.
+3. Validate the four-byte RadioHead header.
+4. Remove the header.
+5. Extract the JSON payload.
+6. Parse the JSON only after removing the header.
+
+Do not construct a String from the raw packet before removing the header.
+
+Do not use a null-terminated String as the raw receive buffer.
+
+Do not assume the first zero byte is the end of the received packet.
+
+Preserve the established mailbox framing.
+
+If the actual RadioHead header behavior is incompatible with the supplied implementation, explain the exact reason before changing it.
+
+### Important packet-length requirement
+
+Check the actual RadioLib 8.0.0 receive API and its packet-length semantics.
+
+Ensure that:
+
+- The receive buffer cannot overflow.
+- The reported packet length is validated against the buffer capacity.
+- The four-byte header is included in the physical packet length.
+- The application JSON length is calculated correctly.
+- No out-of-bounds null terminator is written.
+- The application payload does not exceed 240 bytes.
+
+Do not assume that `radio.getPacketLength()` has the same semantics in every receive mode without checking the library API.
+
+---
+
+## 12. Mailbox event protocol
+
+Support these commands:
 
 - `mail`
 - `open_door`
 - `heartbeat`
 
-The bridge must not automatically activate a relay when it receives `open_door`.
-
-Home Assistant decides what action to take.
-
-### Mail event
+Example mail event:
 
 ```json
 {
@@ -466,7 +614,7 @@ Home Assistant decides what action to take.
 }
 ```
 
-### Door-opening request
+Example door-opening request:
 
 ```json
 {
@@ -482,7 +630,7 @@ Home Assistant decides what action to take.
 }
 ```
 
-### Heartbeat
+Example heartbeat:
 
 ```json
 {
@@ -506,27 +654,41 @@ The path begins with `mailbox`.
 
 Repeaters may append their names and increment `hops`.
 
-The bridge publishes the received mailbox JSON unchanged to:
+Publish the original mailbox JSON unchanged to:
 
 ```text
 lorabridge/rx/mailbox
 ```
 
-Do not translate `open_door` into a LoRa relay pulse.
+### Door-opening safety requirement
 
-Do not automatically send commands to another mesh node.
+The bridge must not automatically activate a relay or execute a door-opening action.
+
+An `open_door` event is a request for Home Assistant.
+
+The bridge must:
+
+1. Validate the event.
+2. Publish the original event to MQTT.
+3. Send the mailbox ACK after successful MQTT publication.
+4. Avoid activating a relay.
+5. Avoid publishing a hardcoded Domoticz door command.
+
+**Important source discrepancy:** The supplied source currently publishes a hardcoded Domoticz command to `domoticz/out` when it receives `open_door`. Remove this behavior. The final implementation must not execute that action automatically.
 
 ---
 
-## 11. Mailbox message validation
+## 13. Mailbox message validation
 
-Implement:
+Implement or retain a clearly defined mailbox processing function:
 
 ```cpp
-void processMailboxMessage(JsonDocument& doc);
+void processMailboxMessage(
+    JsonDocument& doc,
+    bool radioHeadMailbox,
+    int rxEntry
+);
 ```
-
-Call it before the generic mesh-command ignore logic.
 
 Recognize a mailbox message when:
 
@@ -539,34 +701,38 @@ Validate:
 - `from == "mailbox"`.
 - `origin == "mailbox"`.
 - `to == "bridge"`.
-- `cmd` is exactly `mail`, `open_door`, or `heartbeat`.
+- `cmd` is exactly `mail`, `open_door` or `heartbeat`.
 - `id` is a nonzero `uint32_t`.
 - `count` is an integer.
 - `battery_mv` is an integer.
-- `path` is an array.
-- The first path entry is `mailbox`.
-- The path contains no more than six entries.
-- Every path entry is a valid node name.
 - `hops` is an integer.
+- `path` is an array.
+- Path length is between 1 and 6.
+- First path entry is `mailbox`.
+- Every path entry is a valid node name.
 - Route consistency is checked where practical.
+
+For route consistency, verify:
+
+```text
+hops == path.size() - 1
+```
+
+unless inspection of the existing repeater protocol establishes a different definition.
+
+Use appropriate integer validation.
+
+Do not accidentally reject valid heartbeat messages because `count` is zero or because their command differs from `mail`.
 
 Reject malformed messages without MQTT publication or ACK.
 
-Do not allow malformed or incorrectly addressed messages to trigger mailbox ACK generation.
-
-### Heartbeat-specific validation
-
-Heartbeat messages must be accepted and published.
-
-They must not be rejected simply because their command is not `mail` or `open_door`.
-
-Heartbeat messages must also receive an ACK if they pass validation and are successfully published to MQTT.
+Do not allow incorrectly addressed messages to trigger mailbox ACK generation.
 
 ---
 
-## 12. Mailbox MQTT publication and acknowledgement
+## 14. Mailbox MQTT publication and acknowledgement
 
-For a new, valid mailbox message:
+For a new valid mailbox message:
 
 1. Require an active MQTT connection.
 2. Publish the original received JSON unchanged to `lorabridge/rx/mailbox`.
@@ -580,28 +746,36 @@ If MQTT is disconnected or publication fails:
 - Do not ACK the message.
 - Allow the mailbox to retry.
 
-This ensures that the mailbox is not told its message was accepted when the bridge could not submit it to MQTT.
+A successful `mqtt.publish()` return value confirms client-side submission. It does not prove that Home Assistant processed the message.
 
 ### Duplicate messages
 
-If a message ID is already in the duplicate cache:
+If an ID is already in the duplicate cache:
 
 1. Do not publish the message again.
 2. Transmit the ACK again.
 
-This allows a mailbox retry to succeed if the original ACK was lost.
+This permits a mailbox retry to succeed if the original ACK was lost.
 
 Do not claim exactly-once delivery.
 
-`mqtt.publish()` returning true confirms client-side submission, not that Home Assistant has processed the message.
+The duplicate cache is a limited RAM-based mechanism, not permanent storage.
+
+### MQTT and ACK ordering
+
+The ACK must not be sent before the MQTT publication has returned success.
+
+The mailbox ACK must be transmitted immediately after successful MQTT publication.
+
+A queued Floor5 command must not interrupt mailbox ACK generation.
 
 ---
 
-## 13. Mailbox duplicate cache
+## 15. Mailbox duplicate cache
 
-Implement a RAM-based ring buffer containing 16 recently published mailbox message IDs.
+Use a RAM-based ring buffer containing 16 recently published mailbox message IDs.
 
-Provide functions such as:
+Provide:
 
 ```cpp
 bool mailboxMessageSeen(uint32_t id);
@@ -611,22 +785,20 @@ void rememberMailboxMessage(uint32_t id);
 Requirements:
 
 - Remember only after successful MQTT publication submission.
-- Do not remember rejected or failed messages.
-- Duplicate detection must work for `mail`, `open_door`, and `heartbeat`.
-- Do not publish duplicates again.
+- Do not remember rejected messages.
+- Do not remember failed MQTT publications.
+- Duplicate detection applies to `mail`, `open_door` and `heartbeat`.
+- Do not publish duplicate messages again.
 - ACK valid duplicates again.
-
-The cache resets when the ESP8266 restarts.
+- Cache resets after ESP32 restart.
 
 Home Assistant should also deduplicate critical automation events using the mailbox message ID.
 
 ---
 
-## 14. Mailbox ACK generation
+## 16. Mailbox ACK generation
 
-After a valid new mailbox message has been successfully submitted to MQTT, generate an ACK.
-
-Example direct ACK:
+After successful MQTT publication of a new mailbox event, generate:
 
 ```json
 {
@@ -644,42 +816,50 @@ Example direct ACK:
 The ACK must:
 
 - Use the original mailbox message ID.
-- Have `from` set to `bridge`.
-- Have `to` set to `mailbox`.
-- Have `origin` set to `mailbox`.
-- Have `status` set to `accepted`.
+- Set `from` to `bridge`.
+- Set `to` to `mailbox`.
+- Set `origin` to `mailbox`.
+- Set `status` to `accepted`.
 - Copy the received route path in its original order.
 - Set `ackPos` to `path.size() - 1`.
 
 Do not append `bridge` to the path.
 
-### ACK transmission
+### RadioHead ACK framing
 
-The mailbox uses RadioHead framing.
-
-The bridge must prepend the four-byte RadioHead header:
+Prepend the four-byte header:
 
 ```text
 FF FF 00 00
 ```
 
-Then transmit the binary buffer using the correct RadioLib 8.0.0 API.
+Transmit the binary buffer using the correct RadioLib 8.0.0 API.
 
 The JSON ACK must remain intact after the four-byte header.
 
+Validate the complete binary packet length before transmission.
+
 Log:
 
-- Mailbox message ID.
+- Original mailbox message ID.
 - ACK JSON.
 - Binary packet length.
 - RadioLib transmit result.
 - RSSI and SNR of the received mailbox message.
 
-A successful RadioLib transmit result means the bridge transmission operation succeeded. It does not by itself prove the mailbox received the ACK.
+A successful RadioLib transmit result means that the bridge's transmission operation succeeded. It does not prove the mailbox received the ACK.
+
+### Transmission implementation
+
+Inspect the actual RadioLib API.
+
+Use the correct overload for binary transmission, including any required buffer length.
+
+Do not assume `radio.transmit(raw, length)` is supported without verifying the installed version.
 
 ---
 
-## 15. Multi-hop mailbox routing
+## 17. Multi-hop mailbox routing
 
 The mailbox may communicate directly with the bridge or through an existing mesh repeater.
 
@@ -689,7 +869,7 @@ Example received path:
 ["mailbox", "floor5"]
 ```
 
-The bridge must construct the reverse ACK using:
+The bridge constructs the reverse ACK:
 
 ```json
 {
@@ -709,22 +889,27 @@ The mailbox accepts only an ACK matching:
 - `type == "ack"`.
 - `from == "bridge"`.
 - `to == "mailbox"`.
-- The original message ID.
+- Original message ID.
 - `status == "accepted"`.
 
 ### Critical compatibility warning
 
-The existing LoRa-E5 firmware's `processAck()` implementation and routing cache must be checked before claiming multi-hop mailbox ACK support.
+Inspect the actual Floor5 LoRa-E5 `processAck()` implementation and routing cache before claiming multi-hop mailbox ACK support.
 
-Do not modify the Floor5 firmware without authorization.
+Do not assume the current Floor5 firmware supports the proposed reverse ACK format.
 
-If the current implementation cannot route this ACK correctly, explain the exact incompatibility and identify the smallest required change.
+Do not modify Floor5 firmware without authorization.
 
-Direct mailbox-to-bridge ACK operation and multi-hop ACK operation must be treated as separate test cases.
+If the current implementation cannot route the ACK correctly:
+
+- Explain the exact incompatibility.
+- Identify the smallest required change.
+- Separate direct communication from multi-hop communication.
+- Do not claim multi-hop functionality has been verified.
 
 ---
 
-## 16. Mailbox retry behavior
+## 18. Mailbox retry behavior
 
 The mailbox firmware is responsible for retries.
 
@@ -738,73 +923,185 @@ Expected mailbox behavior:
 - Sleep after successful ACK.
 - Sleep after all attempts fail.
 
-The bridge must handle repeated copies of the same mailbox event using its duplicate cache.
+The bridge must handle repeated copies of the same event using its duplicate cache.
 
 ---
 
-## 17. Main loop requirements
+## 19. Web Monitor
 
-Preserve the existing main-loop order:
+Preserve the existing browser-based Web Monitor.
+
+The web monitor is an important existing feature and must not be removed or replaced by a simplified page.
+
+Use the ESP32 `WebServer` implementation.
+
+HTTP server:
 
 ```cpp
-void loop() {
-    ArduinoOTA.handle();
-
-    if (otaInProgress) {
-        return;
-    }
-
-    maintainWiFi();
-    connectMQTT();
-
-    if (mqtt.connected()) {
-        mqtt.loop();
-    }
-
-    receiveLoRa();
-    processPendingCommand();
-
-    ArduinoOTA.handle();
-}
+WebServer server(80);
 ```
 
-Maintain bounded LoRa reception.
+Keep the existing monitor page design and functionality unless a correction is necessary.
 
-Avoid unnecessary blocking delays.
+### Main monitor page
 
-Do not transmit a queued Floor5 command inside the MQTT callback.
+Serve the monitor page at:
 
-### ACK priority
+```text
+/
+```
 
-A mailbox ACK is time-sensitive because the mailbox is waiting for it.
+The page must display:
 
-Ensure that:
+- Bridge Wi-Fi status.
+- Bridge IP address.
+- MQTT connection status.
+- LoRa radio status.
+- Amsterdam local time.
+- Uptime.
+- Free heap.
+- Total LoRa RX count.
+- Total LoRa TX count.
 
-- A mailbox ACK is transmitted immediately after successful MQTT publication.
-- A queued Floor5 command cannot interrupt mailbox ACK generation.
-- The bridge does not start another LoRa transmission before the mailbox ACK has completed.
+### Event history
 
-If needed, introduce a small scheduling or priority mechanism without changing the existing Floor5 retry behavior.
+Maintain the existing circular history:
+
+```cpp
+const uint8_t LOG_SIZE = 20;
+```
+
+Display the last 20 radio events, newest first.
+
+Include:
+
+- Time.
+- Direction.
+- From.
+- To.
+- Command.
+- Message ID.
+- Last hop.
+- Hops.
+- Route.
+- RSSI.
+- SNR.
+- MQTT status.
+- ACK status.
+- Details.
+- Original JSON payload.
+
+Keep the existing `RadioEvent` structure and event-history functionality where practical.
+
+### API endpoint
+
+Preserve:
+
+```text
+/api/messages
+```
+
+Return JSON containing:
+
+- Wi-Fi status.
+- IP address.
+- MQTT status.
+- Radio readiness.
+- Local time.
+- Uptime.
+- Free heap.
+- RX and TX counters.
+- Event history.
+
+### Browser behavior
+
+- Refresh every 2 seconds.
+- Do not cache API responses.
+- Display the newest event first.
+- Show full JSON in expandable details.
+- Use `textContent` for received values.
+- Do not insert received LoRa or MQTT content using unsafe HTML injection.
+
+### Web monitor corrections
+
+Review:
+
+- JSON document capacity.
+- Response buffer size.
+- Event-history memory use.
+- String allocations.
+- JSON serialization.
+- HTTP response handling.
+- Browser refresh behavior.
+
+The web monitor must not interfere with LoRa reception, mailbox ACK priority, MQTT processing or OTA.
+
+Do not expose MQTT credentials or other secrets through the monitor.
 
 ---
 
-## 18. Diagnostics and Serial output
+## 20. Event logging and diagnostics
 
-Serial speed:
+Use Serial:
 
 ```cpp
-115200
+Serial.begin(115200);
 ```
 
-Serial is for debugging only.
+Preserve the existing event-history structure and logging functions:
+
+```cpp
+struct RadioEvent;
+int logRadioEvent(...);
+void setMqttStatus(...);
+void setAckStatus(...);
+void setDetail(...);
+```
+
+Preserve the existing event counters:
+
+```cpp
+uint32_t totalRx;
+uint32_t totalTx;
+```
+
+Record:
+
+- Event timestamp in milliseconds.
+- Unix epoch when NTP is available.
+- Direction.
+- From.
+- To.
+- Command.
+- Last hop.
+- Route.
+- Hops.
+- ACK position.
+- Message ID.
+- RSSI.
+- SNR.
+- MQTT status.
+- ACK status.
+- Details.
+- Payload.
+
+Ensure event logging does not corrupt older entries or write outside fixed-size character arrays.
+
+Use safe string-copying methods.
+
+Do not store secrets in the event history.
+
+### Serial diagnostics
 
 Log:
 
 - Wi-Fi connection and IP.
 - OTA start, progress and errors.
 - MQTT connection and reconnection.
-- LoRa initialization.
+- LoRa initialization and configuration.
 - LoRa receive and transmit results.
+- Raw packet length.
+- RadioHead header detection.
 - RSSI and SNR.
 - Heartbeats.
 - ACK reception.
@@ -816,9 +1113,12 @@ Log:
 - Mailbox message IDs.
 - MQTT publication success or failure.
 - Duplicate detection.
-- Mailbox ACK JSON and transmit result.
+- Mailbox ACK JSON.
+- Binary ACK packet length.
+- ACK transmit result.
+- Web monitor initialization.
 
-Example successful mailbox operation:
+Example:
 
 ```text
 [RX] Raw length: 137
@@ -828,24 +1128,166 @@ Example successful mailbox operation:
 [MAILBOX] Command: heartbeat
 [MAILBOX] MQTT publish: success
 [MAILBOX] ACK TX: {"type":"ack",...}
+[MAILBOX] Binary length: 96
 [MAILBOX] ACK result: 0
 ```
 
-Do not claim mailbox ACK reception based only on the bridge transmit result.
+Do not claim remote ACK reception based only on the bridge transmit result.
 
 ---
 
-## 19. Existing functionality that must remain unchanged
+## 21. NTP and Amsterdam local time
 
-Preserve:
+Preserve the existing NTP functionality.
 
+Use:
+
+```cpp
+const char* TIME_ZONE = "CET-1CEST,M3.5.0/2,M10.5.0/3";
+const char* NTP_SERVER_1 = "nl.pool.ntp.org";
+const char* NTP_SERVER_2 = "pool.ntp.org";
+```
+
+Configure time using the ESP32-compatible API:
+
+```cpp
+configTzTime(
+    TIME_ZONE,
+    NTP_SERVER_1,
+    NTP_SERVER_2
+);
+```
+
+Preserve the existing:
+
+```cpp
+String amsterdamTime(time_t epoch);
+void setupNTP();
+```
+
+Use Amsterdam local time for the event monitor when NTP is available.
+
+If time is unavailable, use uptime-based timestamps.
+
+Do not block LoRa reception waiting for NTP.
+
+---
+
+## 22. Main loop and scheduling
+
+Preserve the existing main-loop functionality.
+
+The current implementation includes:
+
+```cpp
+void loop() {
+    ArduinoOTA.handle();
+
+    if (otaInProgress) return;
+
+    maintainWiFi();
+    connectMQTT();
+
+    if (mqtt.connected()) {
+        mqtt.loop();
+    }
+
+    server.handleClient();
+
+    receiveLoRa();
+
+    processPendingCommand();
+
+    server.handleClient();
+
+    ArduinoOTA.handle();
+}
+```
+
+Retain:
+
+- OTA handling.
+- Wi-Fi maintenance.
+- MQTT connection management.
+- MQTT callback processing.
+- Web server processing.
+- LoRa reception.
+- Pending command processing.
+
+### Mailbox ACK priority
+
+A mailbox ACK is time-sensitive.
+
+Ensure that:
+
+1. A mailbox ACK is transmitted immediately after successful MQTT publication.
+2. The MQTT callback never transmits LoRa packets.
+3. A queued Floor5 command cannot interrupt mailbox ACK generation.
+4. No other LoRa transmission starts before the mailbox ACK transmission has completed.
+5. The existing Floor5 command retry behavior remains unchanged.
+
+Mailbox ACK generation must occur synchronously within mailbox receive processing, after MQTT publication succeeds.
+
+If necessary, introduce a small scheduling or priority mechanism without redesigning the existing queue.
+
+Avoid unnecessary blocking delays.
+
+Use bounded LoRa receive operations.
+
+Check whether the chosen RadioLib receive implementation blocks for the full timeout and assess the impact on MQTT, web-server and OTA responsiveness.
+
+---
+
+## 23. Memory, buffers and reliability
+
+The target is ESP32, not ESP8266.
+
+Nevertheless, memory usage and packet handling must be reviewed carefully.
+
+Check:
+
+- LoRa receive buffer size.
+- Maximum application payload.
+- RadioHead header overhead.
+- MQTT buffer size.
+- ArduinoJson document capacity.
+- Web monitor response size.
+- Event-history storage.
+- String allocations.
+- Fixed-size character arrays.
+- Stack usage.
+- Buffer boundaries.
+- JSON serialization.
+- MQTT publication limits.
+
+The maximum application JSON payload is 240 bytes.
+
+The four-byte RadioHead header is additional framing overhead.
+
+Do not truncate received JSON.
+
+Do not parse invalid or incomplete packets.
+
+Do not use an unsafe conversion from arbitrary binary data to String.
+
+Ensure the implementation does not overflow a buffer when appending a null terminator.
+
+---
+
+## 24. Existing functionality that must remain unchanged
+
+Preserve all of the following:
+
+- TTGO T-Beam ESP32 target.
+- Confirmed SX1276 GPIO configuration.
 - WiFiManager configuration.
 - Wi-Fi reconnection.
 - ArduinoOTA.
 - MQTT broker settings and topics.
 - MQTT Last Will.
 - Bridge status publication.
-- LoRa configuration.
+- Bridge IP publication.
+- LoRa frequency and modulation settings.
 - Bridge TX power of 14 dBm.
 - Existing Floor5 MQTT-to-LoRa command queue.
 - Three command transmission attempts.
@@ -855,119 +1297,178 @@ Preserve:
 - Heartbeat forwarding.
 - Ordinary telemetry forwarding.
 - Mesh command logging and ignoring.
-- Existing Floor5 relay behavior.
-- Existing Floor5 firmware.
 - No mesh repeating by the bridge.
+- Mailbox binary RadioHead packet handling.
+- Mailbox message validation.
+- Mailbox MQTT publication.
+- Mailbox duplicate detection.
+- Mailbox ACK generation.
+- Web Monitor.
+- Twenty-entry event history.
+- RSSI and SNR logging.
+- Amsterdam local time.
+- NTP synchronization.
+- Free heap reporting.
+- Uptime reporting.
 
-Do not silently remove, simplify, or rewrite existing working functions.
-
----
-
-## 20. PlatformIO configuration
-
-Generate a complete `platformio.ini`.
-
-Use the existing working project's board configuration if its source is provided.
-
-Otherwise, use `esp12e` as an explicit assumption:
-
-```ini
-[env:esp12e]
-platform = espressif8266
-board = esp12e
-framework = arduino
-monitor_speed = 115200
-
-lib_deps =
-    jgromes/RadioLib@8.0.0
-    bblanchon/ArduinoJson@7.4.3
-    knolleary/PubSubClient
-    tzapu/WiFiManager
-```
-
-`ESP8266WiFi` and `ArduinoOTA` are supplied by the ESP8266 Arduino framework.
-
-Use APIs compatible with the specified versions.
-
-Do not invent library methods.
+Do not silently remove, simplify or rewrite existing working features.
 
 ---
 
-## 21. Required deliverables
+## 25. Required deliverables
 
-Generate a complete PlatformIO project containing:
+Generate a complete PlatformIO project:
 
 ```text
 LoRaBridge/
 ├── platformio.ini
+├── include/
+│   └── secrets.h
 └── src/
     └── main.cpp
 ```
+
+`secrets.h` must contain MQTT credential placeholders only.
 
 The deliverables must include:
 
 1. Complete `platformio.ini`.
 2. Complete `src/main.cpp`.
-3. All global variables and required declarations.
-4. All required functions.
+3. Complete `include/secrets.h` template.
+4. All global variables and required declarations.
 5. Wi-Fi and MQTT management.
 6. OTA handling.
-7. LoRa initialization and reception.
-8. Correct binary RadioHead mailbox packet handling.
-9. Mailbox message validation.
-10. MQTT mailbox event publication.
-11. Mailbox duplicate detection.
-12. Mailbox ACK generation and transmission.
-13. Existing Floor5 command queue.
-14. Existing ACK processing.
-15. Existing heartbeat and telemetry forwarding.
-16. Complete `setup()` and `loop()`.
+7. NTP configuration.
+8. LoRa initialization and reception.
+9. Correct binary RadioHead mailbox packet handling.
+10. Mailbox message validation.
+11. MQTT mailbox event publication.
+12. Mailbox duplicate detection.
+13. Mailbox ACK generation and transmission.
+14. Existing Floor5 command queue.
+15. Existing ACK processing.
+16. Existing heartbeat and telemetry forwarding.
+17. Complete Web Monitor HTML and JavaScript.
+18. Complete event-history functionality.
+19. Complete `setup()`.
+20. Complete `loop()`.
 
 No pseudocode.
 
 No omitted functions.
 
-No unexplained placeholders except MQTT credentials.
+No unexplained placeholders except credentials and genuinely environment-specific values.
 
 Do not put a second firmware copy inside `src/`.
 
-The code must be copy-paste ready.
+The project must be copy-paste ready.
 
 ---
 
-## 22. Source inspection and change control
+## 26. Source inspection and code review
 
-If I provide the current working bridge source:
+Before generating the final project:
 
-1. Read the entire source file.
-2. Identify existing functions and behavior.
-3. Preserve working code.
-4. Make the smallest necessary changes.
-5. Add mailbox support without replacing unrelated functionality.
-6. Check for duplicate globals and functions.
-7. Check that there is exactly one `setup()` and one `loop()`.
-8. Review the final source for missing braces, incomplete functions and incorrect declarations.
-9. Review the changes against the original source.
-10. Explain every significant modification.
+1. Read the supplied source completely.
+2. Compare the implementation with every requirement.
+3. Identify existing defects.
+4. Identify API incompatibilities.
+5. Identify protocol incompatibilities.
+6. Identify unsafe memory operations.
+7. Identify incorrect validation.
+8. Identify scheduling and timing problems.
+9. Identify conflicting behavior.
+10. Make the smallest necessary corrections.
+11. Check for duplicate globals and functions.
+12. Check for exactly one `setup()` and one `loop()`.
+13. Check all function declarations and definitions.
+14. Check all required library includes.
+15. Check all buffer sizes.
+16. Check the final MQTT topics and payloads.
+17. Check the final LoRa configuration.
+18. Review the final source for missing braces and incomplete functions.
+19. Explain every significant modification.
 
-Do not generate a replacement based on assumptions when the actual source is available.
+Pay particular attention to these known source discrepancies:
 
-Do not modify the existing LoRa-E5 mesh-node firmware unless explicitly authorized.
+### A. Radio power
+
+The supplied source sets 20 dBm.
+
+The final project requires 14 dBm.
+
+Correct it.
+
+### B. RadioLib API
+
+The supplied source uses `ConfigLoRa_t` and `radio.begin(config)`.
+
+Verify whether this is supported by the actual installed RadioLib 8.0.0 version.
+
+If not, replace it with the documented SX1276 initialization API.
+
+### C. Mailbox door action
+
+The supplied source publishes a hardcoded Domoticz command for `open_door`.
+
+Remove this behavior.
+
+The bridge must publish the request to MQTT and ACK it, without executing the door action.
+
+### D. Mailbox integer validation
+
+Review `count`, `battery_mv`, `hops` and `id` validation.
+
+Ensure that the selected ArduinoJson checks accept the intended values and reject invalid types and out-of-range values.
+
+### E. Radio receive buffer
+
+Review the use of `radio.receive()`, `radio.getPacketLength()` and the raw binary buffer.
+
+Ensure that the actual packet length and null termination are handled safely.
+
+### F. RadioHead ACK transmission
+
+Verify that the selected RadioLib binary transmit API supports the exact buffer and length used.
+
+### G. Mailbox route validation
+
+Verify `hops` and `path` consistency.
+
+Do not silently accept malformed routes.
+
+### H. Web Monitor event logging
+
+Ensure that RX/TX event indexing remains correct when the circular history wraps.
+
+Ensure that status updates refer to the correct event entry.
+
+### I. ACK status matching
+
+Ensure that an ACK only cancels the command queue when its ID, sender and destination match the active command.
+
+### J. MQTT publication
+
+Distinguish between MQTT being connected and `mqtt.publish()` successfully submitting a message.
+
+Do not ACK mailbox events after a failed MQTT publication.
 
 ---
 
-## 23. Required validation
+## 27. Required validation
 
-Check the code for:
+Review the final implementation for:
 
 - RadioLib 8.0.0 API compatibility.
 - ArduinoJson 7.4.3 API compatibility.
+- ESP32 Arduino framework compatibility.
+- PlatformIO board compatibility.
 - Binary packet handling.
 - Four-byte RadioHead header handling.
 - Maximum packet length.
-- JSON buffer capacity.
-- Correct message validation.
+- JSON document capacity.
 - Correct `uint32_t` message IDs.
+- Correct mailbox validation.
 - Correct MQTT publication behavior.
 - Duplicate cache behavior.
 - ACK packet framing.
@@ -975,10 +1476,13 @@ Check the code for:
 - Existing Floor5 ACK matching.
 - MQTT reconnect behavior.
 - OTA behavior.
-- Memory use on ESP8266.
+- Web Monitor behavior.
+- NTP behavior.
+- Memory usage.
 - Blocking operations and timing.
-
-Do not claim compilation or physical hardware testing unless actually performed.
+- Radio TX power.
+- Main-loop scheduling.
+- Mailbox ACK priority.
 
 Clearly distinguish:
 
@@ -987,14 +1491,46 @@ Clearly distinguish:
 - Direct mailbox communication tested.
 - Multi-hop mailbox communication tested.
 - MQTT/Home Assistant integration tested.
+- Web Monitor tested.
+- OTA tested.
+
+Do not claim compilation or physical hardware testing unless actually performed.
+
+Do not claim multi-hop ACK functionality without inspecting and testing the actual Floor5 implementation.
 
 ---
 
-## 24. Required test sequence
+## 28. Required test sequence
 
-Test in this order:
+### Test 1 – ESP32 and SX1276 initialization
 
-### Test 1 – Existing Floor5 command
+Verify:
+
+- Correct board selection.
+- Correct SPI pins.
+- RadioLib initialization succeeds.
+- Frequency is 868.4 MHz.
+- Bandwidth is 125 kHz.
+- Spreading factor is 7.
+- Coding rate is 4/5.
+- Sync word is 0x12.
+- TX power is 14 dBm.
+
+### Test 2 – Wi-Fi and MQTT
+
+Verify:
+
+- WiFiManager starts.
+- Configuration AP is available.
+- ESP32 connects to Wi-Fi.
+- IP address is assigned.
+- MQTT connects.
+- Last Will is configured.
+- Online status is published.
+- IP address is published.
+- MQTT reconnect works.
+
+### Test 3 – Existing Floor5 command
 
 Send a Floor5 MQTT pulse command.
 
@@ -1008,28 +1544,32 @@ Verify:
 - Clean MQTT ACK is published.
 - Existing relay behavior remains unchanged.
 
-### Test 2 – Direct mailbox mail event
+### Test 4 – Direct mailbox mail event
 
 Send a mailbox `mail` event.
 
 Verify:
 
-- Binary RadioHead packet received.
-- Four-byte header removed.
-- JSON parsed correctly.
-- Message validated.
-- Original JSON published to `lorabridge/rx/mailbox`.
+- Binary RadioHead packet is received.
+- Four-byte header is detected and removed.
+- JSON is parsed correctly.
+- Message is validated.
+- Original JSON is published to `lorabridge/rx/mailbox`.
 
-### Test 3 – Direct mailbox ACK
+### Test 5 – Direct mailbox ACK
 
 Verify:
 
 - Bridge creates the correct ACK.
+- Original message ID is retained.
+- Original path is copied.
+- Correct `ackPos` is set.
 - RadioHead header is prepended.
+- Binary length is correct.
 - RadioLib transmits successfully.
 - Mailbox receives and accepts the ACK.
 
-### Test 4 – Missing ACK and retries
+### Test 6 – Missing ACK and retries
 
 Simulate a lost ACK.
 
@@ -1041,28 +1581,29 @@ Verify:
 - Bridge sends another ACK.
 - Mailbox eventually receives the ACK or exhausts its retries.
 
-### Test 5 – Door-opening request
+### Test 7 – Door-opening request
 
-Send an `open_door` event generated after five mailbox activations.
+Send an `open_door` event.
 
 Verify:
 
 - Bridge validates the event.
 - MQTT event is published.
 - Bridge sends an ACK.
-- Bridge does not directly activate a relay.
+- Bridge does not activate a relay.
+- Bridge does not publish a hardcoded Domoticz action.
 - Home Assistant receives the request.
 
-### Test 6 – Mailbox heartbeat
+### Test 8 – Mailbox heartbeat
 
 Verify:
 
 - Heartbeat is accepted.
-- Battery voltage is published.
+- Battery voltage is included in the MQTT payload.
 - Heartbeat receives an ACK.
 - Heartbeat is not rejected by the mailbox command filter.
 
-### Test 7 – Multi-hop mailbox event
+### Test 9 – Multi-hop mailbox event
 
 Test:
 
@@ -1076,7 +1617,7 @@ Verify:
 - Original JSON is published.
 - Reverse ACK path is constructed correctly.
 
-### Test 8 – Multi-hop reverse ACK
+### Test 10 – Multi-hop reverse ACK
 
 Test:
 
@@ -1088,7 +1629,36 @@ Verify that Floor5 processes `ackPos` correctly and forwards the ACK.
 
 Do not claim this test passes without actual verification.
 
-### Test 9 – Regression test
+### Test 11 – Web Monitor
+
+Verify:
+
+- Web page loads.
+- API returns valid JSON.
+- Wi-Fi status is correct.
+- MQTT status is correct.
+- Radio status is correct.
+- Amsterdam time is displayed when available.
+- Uptime and free heap are displayed.
+- RX/TX counters are correct.
+- Event history displays the newest event first.
+- Event history wraps correctly after 20 entries.
+- JSON payloads can be expanded.
+- Page refreshes every two seconds.
+
+### Test 12 – OTA
+
+Verify:
+
+- OTA hostname is correct.
+- OTA starts successfully.
+- MQTT is disconnected.
+- Radio enters sleep mode.
+- Progress is displayed.
+- Successful OTA completes.
+- OTA errors trigger restart.
+
+### Test 13 – Regression test
 
 Verify:
 
@@ -1097,18 +1667,34 @@ Verify:
 - MQTT retry behavior is unchanged.
 - Wi-Fi reconnection works.
 - OTA works.
+- Web Monitor works.
+- Mailbox events work.
 - The bridge does not become a mesh repeater.
 
 ---
 
-## 25. Final design requirements
+## 29. Final design requirements
 
-The ESP8266 bridge is the always-powered communication gateway between Home Assistant/MQTT and the LoRa devices.
+The ESP32 TTGO T-Beam is the always-powered communication gateway between Home Assistant/MQTT and the LoRa devices.
 
-The mailbox is an ultra-low-power battery-powered device that wakes on physical activation, reports mail or door-opening requests, waits for an ACK, and returns to its low-power state.
+The mailbox is an ultra-low-power battery-powered device that wakes on physical activation, reports mail or door-opening requests, waits for an ACK and returns to its low-power state.
 
-The bridge must reliably receive these events, publish them to MQTT, and acknowledge them.
+The bridge must reliably receive these events, publish them to MQTT and acknowledge them.
 
-The bridge must preserve existing Floor5 functionality and must not automatically execute mailbox door-opening requests.
+The bridge must preserve existing Floor5 functionality.
 
-**Final instruction: Deliver a complete, compilable LoRaBridge V2 PlatformIO project with mailbox integration. Preserve all working features, use the existing protocol, make the smallest necessary changes, and clearly identify anything that cannot be verified without the actual hardware or existing Floor5 firmware.**
+The bridge must not automatically execute mailbox door-opening requests.
+
+The Web Monitor must remain available and provide useful diagnostics without interfering with normal bridge operation.
+
+### Final instruction
+
+Deliver a complete, compilable **LoRaBridge V2 PlatformIO project for ESP32 TTGO T-Beam + SX1276**.
+
+Use the supplied source code as the starting point.
+
+Preserve all working features, correct identified defects, use the existing mailbox protocol, make the smallest necessary changes and clearly identify anything that cannot be verified without actual hardware or the existing Floor5 firmware.
+
+Do not provide pseudocode or partial source files.
+
+Do not claim tests or compilation that have not actually been performed.
